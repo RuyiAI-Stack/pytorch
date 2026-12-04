@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import logging
 import os
+import platform
 from typing import Any, TYPE_CHECKING
 
 
@@ -106,17 +107,74 @@ def _device_supports_tensor_descriptor() -> bool:
         torch.cuda.is_available()
         and torch.cuda.get_device_capability() >= (9, 0)
         and not torch.version.hip
-    ) or has_triton_cpu_backend()
+    ) or get_triton_cpu_backend() == "cpu"
+
+
+@functools.cache
+def get_triton_cpu_backend(*, require_riscv: bool = False) -> str | None:
+    """Resolve the Triton provider for CPU tensors on this host."""
+    if has_triton_package():
+        from triton.backends import backends
+
+        if not require_riscv and "cpu" in backends:
+            return "cpu"
+        if "riscv" in backends and platform.machine().lower().startswith("riscv"):
+            return "riscv"
+    if require_riscv:
+        raise RuntimeError(
+            "Triton backend 'riscv' requires a RISC-V host and the Triton 'riscv' backend"
+        )
+    return None
+
+
+def validate_triton_provider_name(provider: str | None) -> None:
+    if provider not in (None, "cpu", "riscv", "amd", "nvidia"):
+        raise ValueError(
+            f"Unknown triton_provider={provider!r}. Expected 'amd', 'cpu', 'nvidia' or 'riscv'."
+        )
+
+
+@functools.cache
+def triton_provider_for_device(provider: str, device_type: str) -> str | None:
+    validate_triton_provider_name(provider)
+    if device_type != ("cpu" if provider in ("cpu", "riscv") else "cuda"):
+        return None
+    validate_triton_provider(provider)
+    return provider
+
+
+def validate_triton_provider(provider: str) -> None:
+    """Check an explicit Inductor provider against the installed Triton and hardware."""
+    if provider == "riscv":
+        get_triton_cpu_backend(require_riscv=True)
+        return
+    validate_triton_provider_name(provider)
+    if provider == "cpu":
+        if has_triton_package():
+            from triton.backends import backends
+
+            if "cpu" in backends:
+                return
+        raise RuntimeError("Triton backend 'cpu' requires the Triton 'cpu' backend")
+    if has_triton_package():
+        from triton.backends import backends
+
+        import torch
+
+        if (
+            provider in backends
+            and torch.cuda.is_available()
+            and (torch.version.hip is not None) == (provider == "amd")
+        ):
+            return
+    raise RuntimeError(
+        f"Triton backend {provider!r} requires its registered plugin and a matching GPU"
+    )
 
 
 @functools.cache
 def has_triton_cpu_backend() -> bool:
-    if has_triton_package():
-        import triton
-
-        return "cpu" in triton.backends.backends
-
-    return False
+    return get_triton_cpu_backend() is not None
 
 
 @functools.cache
