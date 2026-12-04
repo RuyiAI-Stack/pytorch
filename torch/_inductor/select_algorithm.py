@@ -76,6 +76,7 @@ from .codegen.triton import (
 from .codegen.triton_utils import (
     config_of,
     equal_1_arg_indices,
+    inductor_meta_for_device,
     signature_to_meta,
     triton_meta_device_props,
 )
@@ -95,6 +96,7 @@ from .utils import (
     FakeIndentedBuffer,
     forwarded_cuda_compile_options,
     fp32_matmul_precision_key,
+    get_current_backend,
     get_dtype_size,
     is_gpu,
     Placeholder,
@@ -1063,7 +1065,9 @@ class TritonTemplateKernel(TritonKernel):
 
         inductor_meta = {
             "kernel_name": str(Placeholder.DESCRIPTIVE_NAME),
-            **self.inductor_meta_common(),
+            **inductor_meta_for_device(
+                self.inductor_meta_common, triton_meta["device"]
+            ),
             **FixedGrid.setup_grid_as_args(),
         }
         resolved_host_tma: dict[str, Any] = {}
@@ -4860,7 +4864,7 @@ class AlgorithmSelectorCache(PersistentCache):
         # Passing custom input gen fns to benchmark_fusion NYI, so skip deferred template selection
         # TODO(jgong5): support multi-template on CPU C++ backend
         if input_gen_fns is not None or (
-            layout.device.type == "cpu" and config.cpu_backend != "triton"
+            layout.device.type == "cpu" and get_current_backend("cpu") != "triton"
         ):
             return_multi_template = False
 

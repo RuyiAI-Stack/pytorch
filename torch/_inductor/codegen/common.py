@@ -733,7 +733,7 @@ def _init_builtin_backend_registration() -> None:
         }
         register_backend_for_device(
             "cpu",
-            lambda scheduling: cpu_backends[config.cpu_backend](scheduling),
+            lambda scheduling: cpu_backends[get_current_backend("cpu")](scheduling),
             PythonWrapperCodegen,
             # allow_stack_allocation selects CppWrapperCpuArrayRef, but that is a
             # per-compile config; the choice is made dynamically in
@@ -752,7 +752,7 @@ def _init_builtin_backend_registration() -> None:
         }
         register_backend_for_device(
             "cuda",
-            lambda scheduling: cuda_backends[config.cuda_backend](scheduling),
+            lambda scheduling: cuda_backends[get_current_backend("cuda")](scheduling),
             PythonWrapperCodegen,
             CppWrapperGpu,
             WrapperFxCodegen,

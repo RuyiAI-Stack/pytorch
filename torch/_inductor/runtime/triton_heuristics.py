@@ -112,7 +112,6 @@ from .triton_compat import (
     autograd_profiler,
     CompiledKernel,
     Config,
-    GPUTarget,
     HAS_WARP_SPEC,
     IntelGPUError,
     KernelInterface,
@@ -1697,9 +1696,9 @@ class CachingAutotuner(KernelInterface):
             compile_meta["cc"] = cc_override
 
         if self.device_props.type == "cpu":
-            triton_helpers.set_driver_to_cpu()
+            triton_helpers.set_driver_to_cpu(self.device_props.triton_backend)
         else:
-            triton_helpers.set_driver_to_gpu()
+            triton_helpers.set_driver_to_gpu(self.device_props.triton_backend)
 
         if not ASTSource:
             raise RuntimeError("Installed triton version too old, please upgrade")
@@ -1722,11 +1721,7 @@ class CachingAutotuner(KernelInterface):
         else:
             arch = compile_meta["cc"]
 
-        target = GPUTarget(
-            compile_meta["device_type"],
-            arch,
-            self.device_props.warp_size_or_default,
-        )
+        target = triton_helpers.get_compiler_target(self.device_props, arch)
 
         options = self._create_compile_options(cfg, compile_meta)
 

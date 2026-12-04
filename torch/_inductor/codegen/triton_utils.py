@@ -1,13 +1,16 @@
 # mypy: allow-untyped-defs
+import contextvars
 import functools
+import inspect
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 import sympy
 
 import torch
 from torch.utils._sympy.symbol import symbol_is_type, SymT
-from torch.utils._triton import has_triton_block_ptr
+from torch.utils._triton import get_triton_cpu_backend, has_triton_block_ptr
 
 from .. import config
 from ..runtime.hints import AttrsDescriptorWrapper, DeviceProperties
@@ -98,6 +101,33 @@ def use_uint8_triton_storage_for_cuda_float8_e4m3fn(
     return DeviceProperties.create(device).cc < 89
 
 
+_legacy_meta_device: contextvars.ContextVar[DeviceProperties | None] = (
+    contextvars.ContextVar("inductor_triton_meta_provider", default=None)
+)
+
+
+@functools.cache
+def _accepts_device_props(hook: Callable[..., Any]) -> bool:
+    return "device_props" in inspect.signature(hook).parameters
+
+
+def inductor_meta_for_device(
+    build_meta: Callable[..., dict[str, Any]], device: DeviceProperties
+) -> dict[str, Any]:
+    if _accepts_device_props(getattr(build_meta, "__func__", build_meta)):
+        return build_meta(device_props=device)
+    # Compatibility for extensions overriding the original zero-argument hook.
+    token = _legacy_meta_device.set(device)
+    try:
+        return build_meta()
+    finally:
+        _legacy_meta_device.reset(token)
+
+
+def _device_triton_provider(device: torch.device) -> str | None:
+    return get_triton_cpu_backend() if device.type == "cpu" else None
+
+
 def triton_meta_device_props(device: torch.device) -> DeviceProperties:
     """DeviceProperties for a kernel's triton_meta, respecting compile-on-one-rank.
 
@@ -124,7 +154,10 @@ def triton_meta_device_props(device: torch.device) -> DeviceProperties:
 
     if _coor_enabled():
         device = torch.device(device.type)
-    return DeviceProperties.create(device)
+    props = DeviceProperties.create(device)
+    if (provider := _device_triton_provider(device)) is not None:
+        return props._replace(triton_backend=provider)
+    return props
 
 
 def signature_of(

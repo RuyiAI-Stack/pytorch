@@ -34,6 +34,10 @@ class TestTritonUtils(TestCase):
         from triton.backends.compiler import GPUTarget
         from triton.runtime import driver
 
+        import torch
+        from torch._inductor.runtime import triton_helpers
+        from torch._inductor.runtime.hints import DeviceProperties
+
         class Driver:
             def __init__(self, arch=1):
                 self.arch = arch
@@ -48,6 +52,9 @@ class TestTritonUtils(TestCase):
         previous = triton_utils._installed_driver(driver)
         self.addCleanup(driver.set_active, previous)
         external = Driver(7)
+        props = DeviceProperties.create(torch.device("cpu"))._replace(
+            triton_backend="riscv"
+        )
         with (
             mock.patch.dict(
                 triton.backends.backends, {"riscv": SimpleNamespace(driver=Driver)}
@@ -56,7 +63,7 @@ class TestTritonUtils(TestCase):
         ):
             compiler.return_value.hash.return_value = "same compiler"
             driver.set_active(external)
-            target = triton_utils.triton_provider_target("riscv")
+            target = triton_helpers.get_compiler_target(props, 0)
             self.assertEqual(target.arch, 7)
             first = triton_utils.triton_hash_with_backend("riscv")
             self.assertEqual(first, triton_utils.triton_hash_with_backend())
@@ -65,12 +72,12 @@ class TestTritonUtils(TestCase):
             with mock.patch.object(
                 driver, "set_active", wraps=driver.set_active
             ) as select:
-                triton_utils.set_triton_provider_driver("riscv")
-                triton_utils.set_triton_provider_driver("riscv")
+                triton_helpers.set_driver_to_cpu("riscv")
+                triton_helpers.set_driver_to_cpu("riscv")
                 select.assert_not_called()
             other = OtherDriver()
             driver.set_active(other)
-            self.assertEqual(triton_utils.triton_provider_target("riscv").arch, 1)
+            self.assertEqual(triton_helpers.get_compiler_target(props, 0).arch, 1)
             self.assertIs(driver.active, other)
             with mock.patch.object(
                 Driver, "get_current_target", side_effect=RuntimeError("probe failed")
@@ -81,9 +88,9 @@ class TestTritonUtils(TestCase):
             driver.set_active(None)
             self.assertEqual(triton_utils.triton_provider_target("riscv").arch, 1)
             self.assertIsNone(triton_utils._installed_driver(driver))
-            triton_utils.set_triton_provider_driver("riscv")
+            triton_helpers.set_driver_to_cpu("riscv")
             selected = driver.active
-            triton_utils.set_triton_provider_driver("riscv")
+            triton_helpers.set_driver_to_cpu("riscv")
             self.assertIs(driver.active, selected)
 
     @unittest.skipUnless(triton_utils.has_triton_package(), "requires triton")
@@ -177,6 +184,21 @@ class TestTritonUtils(TestCase):
                 TritonUnavailableError, "'cpu'.*'riscv'.*RISC-V"
             ):
                 CpuInterface.raise_if_triton_unavailable()
+
+    def test_old_device_properties_pickle(self):
+        import pickle
+
+        from torch._inductor.runtime.hints import DeviceProperties
+
+        old_fields = ("cpu", 0, 1, 0, None, None, None, None, None, None)
+
+        class Legacy:
+            def __reduce__(self):
+                return DeviceProperties, old_fields
+
+        self.assertIsNone(pickle.loads(pickle.dumps(Legacy())).triton_backend)
+        selected = DeviceProperties(*old_fields, triton_backend="riscv")
+        self.assertEqual(pickle.loads(pickle.dumps(selected)), selected)
 
     @unittest.skipUnless(triton_utils.has_triton_package(), "requires triton")
     def test_select_riscv_cpu_provider(self):
