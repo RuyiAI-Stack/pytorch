@@ -125,6 +125,12 @@ def inductor_meta_for_device(
 
 
 def _device_triton_provider(device: torch.device) -> str | None:
+    if config.triton_provider is not None:
+        from torch.utils._triton import triton_provider_for_device
+
+        provider = triton_provider_for_device(config.triton_provider, device.type)
+        if provider is not None:
+            return provider
     return get_triton_cpu_backend() if device.type == "cpu" else None
 
 

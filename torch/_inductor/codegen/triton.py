@@ -8476,9 +8476,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """
         if device_type == "cpu":
             props = triton_meta_device_props(torch.device("cpu"))
-            if props.triton_backend == "riscv":
-                return "triton_helpers.set_driver_to_cpu('riscv')"
+            if props.triton_backend == "riscv" or config.triton_provider == "cpu":
+                return f"triton_helpers.set_driver_to_cpu({props.triton_backend!r})"
             return "triton_helpers.set_driver_to_cpu()"
+        if device_type == "cuda" and config.triton_provider in ("amd", "nvidia"):
+            return f"triton_helpers.set_driver_to_gpu({config.triton_provider!r})"
         return "triton_helpers.set_driver_to_gpu()"
 
     @classmethod
@@ -8554,7 +8556,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             target = get_compiler_target(device_props, device_props.cc)
             backend_hash = torch.utils._triton.triton_hash_with_backend(target=target)
         else:
-            provider = device_props.triton_backend if device_props is not None else None
+            provider = (
+                config.triton_provider
+                if device_props is None
+                else device_props.triton_backend
+            )
             backend_hash = (
                 torch.utils._triton.triton_hash_with_backend(provider)
                 if provider is not None

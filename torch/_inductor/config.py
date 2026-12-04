@@ -3603,7 +3603,23 @@ class rocm:
     origami_topk: int = int(os.environ.get("TORCHINDUCTOR_ORIGAMI_TOPK", "6"))
 
 
-# Backend to use for CPU codegen either "cpp" or "triton" (experimental) or "halide" (experimental) or "pallas" (experimental)
+def _validate_triton_provider(provider: Any) -> None:
+    from torch.utils._triton import validate_triton_provider_name
+
+    validate_triton_provider_name(provider)
+
+
+# Select a Triton plugin by entry-point name. CPU tensors use "cpu" or "riscv";
+# CUDA tensors use "nvidia" or "amd" (ROCm). On matching devices, this takes
+# precedence over cpu_backend / cuda_backend and selects Triton codegen; other
+# devices keep their configured backend. None preserves per-device defaults.
+# pyrefly: ignore [bad-assignment]
+triton_provider: Literal["cpu", "riscv", "amd", "nvidia"] | None = Config(
+    default=os.environ.get("TORCHINDUCTOR_TRITON_PROVIDER") or None,
+    validator=_validate_triton_provider,
+)
+
+# The CPU code generator is independent of Triton plugin registration names.
 cpu_backend: Literal["cpp", "triton", "halide", "pallas"] = "cpp"
 
 # Backend to use for CUDA codegen either

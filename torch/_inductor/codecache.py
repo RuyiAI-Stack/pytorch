@@ -2486,8 +2486,20 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         """
         try:
             provider: str | None = None
+            if config.triton_provider is not None:
+                if device_types is None:
+                    torch.utils._triton.validate_triton_provider(config.triton_provider)
+                    provider = config.triton_provider
+                else:
+                    for device_type in device_types:
+                        provider = torch.utils._triton.triton_provider_for_device(
+                            config.triton_provider, device_type
+                        )
+                        if provider is not None:
+                            break
             if (
-                device_types == {"cpu"}
+                provider is None
+                and device_types == {"cpu"}
                 and get_current_backend("cpu") == "triton"
             ):
                 provider = torch.utils._triton.get_triton_cpu_backend()
