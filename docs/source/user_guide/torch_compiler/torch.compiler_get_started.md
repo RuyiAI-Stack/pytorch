@@ -40,6 +40,53 @@ is crucial especially for newer GPUs where the bottleneck is memory
 bandwidth (how quickly you can send data to a GPU) rather than compute
 (how quickly your GPU can crunch floating point operations).
 
+To choose an installed Triton provider for an Inductor graph, pass
+`options={"triton_provider": "riscv"}` or `options={"triton_provider": "cpu"}`
+to `torch.compile` for CPU tensors (`"riscv"` requires a RISC-V host), or use
+`"nvidia"` or `"amd"` for CUDA tensors on NVIDIA or ROCm systems respectively.
+The provider takes precedence over `cpu_backend` or `cuda_backend` and selects
+Triton code generation only for the matching device type, while other devices
+keep their configured code generator. With the default value `None`, the normal
+per-device settings apply: for example, `cpu_backend="triton"` prefers a
+registered `"cpu"` provider, then falls back to `"riscv"` on a RISC-V host.
+
+```python
+import torch
+import torch._inductor.config as inductor_config
+
+def fn(x):
+    return torch.sin(torch.cos(x))
+
+x_cpu = torch.randn(10000, device="cpu")
+
+# 1. Explicit per-compile provider selection ("riscv", "cpu", "nvidia", or "amd"):
+riscv_fn = torch.compile(fn, options={"triton_provider": "riscv"})
+out = riscv_fn(x_cpu)
+
+# 2. Automatic CPU Triton discovery (prefers "cpu", falls back to "riscv" on RISC-V):
+auto_cpu_fn = torch.compile(fn, options={"cpu_backend": "triton"})
+out = auto_cpu_fn(x_cpu)
+
+# 3. Scoped config patch (can be combined with torch.compile(..., mode=...)):
+with inductor_config.patch(triton_provider="riscv"):
+    tuned_fn = torch.compile(fn, mode="max-autotune")
+    out = tuned_fn(x_cpu)
+```
+
+You can also select the default provider process-wide via the
+`TORCHINDUCTOR_TRITON_PROVIDER` environment variable without modifying code:
+
+```bash
+TORCHINDUCTOR_TRITON_PROVIDER=riscv python example.py
+```
+
+An unknown provider name raises `ValueError` when setting compile options or
+Inductor config values. A valid provider with a missing plugin or incompatible
+hardware raises `RuntimeError` when compiling for its device. Kernel and graph
+cache keys include the resolved Triton target, so existing kernels may compile
+again after an upgrade. Use the same PyTorch build for compile workers and
+cached kernel metadata that carry an explicit provider.
+
 Another major optimization that inductor provides is automatic
 support for CUDA graphs.
 CUDA graphs help eliminate the overhead from launching individual
