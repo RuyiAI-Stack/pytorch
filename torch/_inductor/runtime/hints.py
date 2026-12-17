@@ -235,6 +235,8 @@ class DeviceProperties(typing.NamedTuple):
     max_threads_per_block: int | None = None
     warp_size: int | None = None
     xcc_count: int | None = None
+    # Triton target when the provider has a different name from the torch device.
+    triton_backend: str | None = None
 
     @property
     def warp_size_or_default(self) -> int:

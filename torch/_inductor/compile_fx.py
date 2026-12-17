@@ -149,6 +149,7 @@ from .utils import (
     clone_preserve_strides,
     copy_misaligned_inputs,
     get_cloned_parameter_buffer_name,
+    get_current_backend,
     get_first_incompatible_cudagraph_node,
     GraphPartitionMode,
     GraphPartitionPlan,
@@ -2719,7 +2720,8 @@ def get_cpp_wrapper_config(log_cudagraph_skip: bool = True) -> dict[str, object]
         # Default to True for AOTI when an accelerator or the selected CPU
         # Triton backend is available. Subject to change in future.
         else (
-            has_triton(include_cpu=config.cpu_backend == "triton") and V.aot_compilation
+            has_triton(include_cpu=get_current_backend("cpu") == "triton")
+            and V.aot_compilation
         )
     )
     return {

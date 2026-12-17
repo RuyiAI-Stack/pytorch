@@ -3023,6 +3023,9 @@ class _TorchCompileInductorWrapper:
                     f"Unexpected optimization option {key}, known options are "
                     f"{list(config.get_config_copy())}"
                 )
+            entry = owner_config._config[target_key]  # type: ignore[attr-defined]
+            if entry.validator is not None:
+                entry.validator(val)
             attr_type = owner_config.get_type(target_key)  # type: ignore[attr-defined]
             # Subscriptable generic types don't support isinstance so skip the type
             # check. There doesn't seem to be a good way of checking membership without

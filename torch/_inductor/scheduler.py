@@ -7973,7 +7973,7 @@ class Scheduler:
             # Even for CPU, if we are using the halide backend, we still need
             # the merge loops steps below
             if not isinstance(node, (SchedulerNode, FusedSchedulerNode)) or (
-                not node.is_gpu() and config.cpu_backend != "halide"
+                not node.is_gpu() and get_current_backend("cpu") != "halide"
             ):
                 continue
             for snode in node.get_nodes():
@@ -8581,7 +8581,7 @@ class Scheduler:
             raise AssertionError("expected device to be set")
 
         # don't support benchmark fusion for CPU C++ backend right now.
-        if device.type == "cpu" and config.cpu_backend != "triton":
+        if device.type == "cpu" and get_current_backend("cpu") != "triton":
             return FusionResult.fuse(True)
 
         node_list_2 = node2.get_nodes()
@@ -11411,7 +11411,7 @@ class Scheduler:
             return None
 
         # skip halide which does not support mod for index
-        if config.cpu_backend == "halide":
+        if get_current_backend("cpu") == "halide":
             return None
 
         # only support pointwise nodes with the same reduction size
@@ -12321,8 +12321,8 @@ class Scheduler:
                 continue
             device = node2.get_device()
             if device is not None and (
-                (device.type == "cpu" and config.cpu_backend == "halide")
-                or (device.type == "cuda" and config.cuda_backend == "halide")
+                (device.type == "cpu" and get_current_backend("cpu") == "halide")
+                or (device.type == "cuda" and get_current_backend("cuda") == "halide")
             ):
                 # Halide autoschedules may overcompute output tiles via
                 # TailStrategy::ShiftInwards.  That is only semantics-preserving

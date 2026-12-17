@@ -161,8 +161,10 @@ from .simd import (
 )
 from .simd_kernel_features import tiling_scores_suggest_inner_reduction
 from .triton_utils import (
+    _legacy_meta_device,
     config_of,
     equal_1_arg_indices,
+    inductor_meta_for_device,
     is_unaligned_buffer_name,
     rounding_plan,
     select_tile_hint,
@@ -8533,7 +8535,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         kernels on another override this.
         """
         if device_type == "cpu":
+            props = triton_meta_device_props(torch.device("cpu"))
+            if props.triton_backend == "riscv" or config.triton_provider == "cpu":
+                return f"triton_helpers.set_driver_to_cpu({props.triton_backend!r})"
             return "triton_helpers.set_driver_to_cpu()"
+        if device_type == "cuda" and config.triton_provider in ("amd", "nvidia"):
+            return f"triton_helpers.set_driver_to_gpu({config.triton_provider!r})"
         return "triton_helpers.set_driver_to_gpu()"
 
     @classmethod
@@ -8588,9 +8595,39 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
 
     @classmethod
-    def inductor_meta_common(cls):
+    def inductor_meta_common(cls, device_props: DeviceProperties | None = None):
+        """Build shared kernel metadata and fingerprint the kernel's Triton target.
+
+        Template extensions can pass their kernel's device properties explicitly.
+        Legacy zero-argument hooks inherit the device from their call site or graph.
+        """
+        if device_props is None:
+            device_props = _legacy_meta_device.get()
+        if (
+            device_props is None
+            and (device := getattr(V.graph, "current_device", None)) is not None
+        ):
+            device_props = triton_meta_device_props(device)
+        if device_props is not None and device_props.type in ("cuda", "hip"):
+            # A preceding CPU kernel can leave a CPU driver active. Hash the same
+            # GPU target that precompile will pass to Triton on this device.
+            from ..runtime.triton_helpers import get_compiler_target
+
+            target = get_compiler_target(device_props, device_props.cc)
+            backend_hash = torch.utils._triton.triton_hash_with_backend(target=target)
+        else:
+            provider = (
+                config.triton_provider
+                if device_props is None
+                else device_props.triton_backend
+            )
+            backend_hash = (
+                torch.utils._triton.triton_hash_with_backend(provider)
+                if provider is not None
+                else torch.utils._triton.triton_hash_with_backend()
+            )
         inductor_meta = {
-            "backend_hash": torch.utils._triton.triton_hash_with_backend(),
+            "backend_hash": backend_hash,
             "assert_indirect_indexing": config.assert_indirect_indexing,
             "autotune_local_cache": config.autotune_local_cache,
             "autotune_pointwise": config.triton.autotune_pointwise,
@@ -9008,7 +9045,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "mutated_arg_names": mutated_args,
             "optimize_mem": optimize_mem,
             **self.inductor_meta_per_kernel(),
-            **self.inductor_meta_common(),
+            **inductor_meta_for_device(
+                self.inductor_meta_common, triton_meta["device"]
+            ),
         }
 
         # Triton compiler includes equal_to_1 args into constants even

@@ -74,8 +74,14 @@ def inductor_meta_from_config() -> _InductorMetaTy:
     backend_hash = None
     # CPU Triton artifacts also need a backend-specific cache key.
     if has_triton(include_cpu=True):
+        provider = config.triton_provider
+        if provider is not None:
+            try:
+                torch.utils._triton.validate_triton_provider(provider)
+            except RuntimeError:
+                provider = None
         try:
-            backend_hash = torch.utils._triton.triton_hash_with_backend()
+            backend_hash = torch.utils._triton.triton_hash_with_backend(provider)
         except RuntimeError:
             # This can get the error:
             #   RuntimeError: 0 active drivers ([]). There should only be one.

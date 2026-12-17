@@ -60,6 +60,7 @@ from .triton import TritonKernel
 from .triton_utils import (
     config_of,
     equal_1_arg_indices,
+    inductor_meta_for_device,
     is_unaligned_buffer,
     signature_to_meta,
     triton_meta_device_props,
@@ -1021,7 +1022,9 @@ class ComboKernel(Kernel):
             # CPU-copy of mutated args during autotune retries; training-forward
             # graphs must keep it to preserve benchmark inputs across retries.
             "optimize_mem": V.graph.is_inference or V.graph.is_backward,
-            **self.triton_kernel_cls.inductor_meta_common(),
+            **inductor_meta_for_device(
+                self.triton_kernel_cls.inductor_meta_common, triton_meta["device"]
+            ),
         }
         if max_persistent_rblock > 0:
             inductor_meta["max_persistent_rblock"] = max_persistent_rblock

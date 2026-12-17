@@ -99,6 +99,7 @@ from .cpp_utils import cexpr
 from .custom_extern_kernel_codegen import CUSTOM_EXTERN_KERNEL_CODEGEN
 from .triton_utils import (
     config_of,
+    inductor_meta_for_device,
     should_unwrap_unspec_arg,
     signature_to_meta,
     triton_meta_device_props,
@@ -5241,8 +5242,10 @@ class PythonWrapperCodegen(CodeGen):
         """
         from torch._dynamo.device_interface import get_interface_for_device
 
-        from ..runtime.triton_compat import GPUTarget
-        from ..runtime.triton_helpers import try_filter_backend_options_for_target
+        from ..runtime.triton_helpers import (
+            get_compiler_target,
+            try_filter_backend_options_for_target,
+        )
         from ..runtime.triton_heuristics import (
             config_to_dict,
             FixedGrid,
@@ -5416,13 +5419,7 @@ class PythonWrapperCodegen(CodeGen):
         }
         if backend_option_candidates:
             get_interface_for_device(device).raise_if_triton_unavailable(device)
-            if GPUTarget is None:
-                raise AssertionError("expected GPUTarget to be not None")
-            target = GPUTarget(
-                device_props.type,
-                device_props.cc,
-                device_props.warp_size_or_default,
-            )
+            target = get_compiler_target(device_props, device_props.cc)
             # HOP capture deliberately keeps an over-approximation of launch kwargs so
             # a concrete kwarg can still have Triton's direct-call dual meaning:
             # kernel parameter plus backend option. Once the target backend is known,
@@ -5529,7 +5526,11 @@ class PythonWrapperCodegen(CodeGen):
         subs_name = name if config.triton.unique_user_kernel_names else original_name
         inductor_meta["kernel_name"] = name
         triton_info_kernel_cls = self._get_triton_info_kernel_cls()
-        inductor_meta.update(triton_info_kernel_cls.inductor_meta_common())
+        inductor_meta.update(
+            inductor_meta_for_device(
+                triton_info_kernel_cls.inductor_meta_common, device_props
+            )
+        )
 
         compile_wrapper = IndentedBuffer()
         compile_wrapper.splice(triton_info_kernel_cls.gen_common_triton_imports())
