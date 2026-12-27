@@ -2,6 +2,7 @@
 
 #include <ATen/native/DispatchStub.h>
 #include <c10/util/ArrayRef.h>
+#include <cstdint>
 #include <optional>
 
 namespace c10 {
@@ -49,6 +50,7 @@ DECLARE_DISPATCH(cum_fn, logcumsumexp_stub)
 
 DECLARE_DISPATCH(void (*)(const Tensor&, int64_t, bool, Tensor&, Tensor&), aminmax_stub)
 DECLARE_DISPATCH(void (*)(const Tensor&, Tensor&, Tensor&), aminmax_allreduce_stub)
+DECLARE_DISPATCH(int64_t (*)(const Tensor&), sum_bool_all_stub)
 
 // Used in cuda/Normalization.cu
 TORCH_API std::tuple<Tensor&,Tensor&> var_mean_out(
