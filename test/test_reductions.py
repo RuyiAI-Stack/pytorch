@@ -4162,6 +4162,211 @@ class TestReductionsCpuOnly(TestCase):
             actual = torch.linalg.vector_norm(x, 2, dim=-1)
             self.assertEqual(actual, expected, rtol=1e-5, atol=1e-5)
 
+    @parametrize("op", ["min", "max"])
+    @parametrize("size", [1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 65537])
+    @parametrize("strided", [False, True])
+    @parametrize("pattern", ["zeros", "ones", "first", "last", "random"])
+    def test_min_max_bool(self, device, op, size, strided, pattern):
+        x = torch.randint(0, 2, (size * 2,), dtype=torch.bool, device=device)
+        x = x[::2] if strided else x[:size]
+        if pattern in ("zeros", "ones"):
+            x.fill_(pattern == "ones")
+        elif pattern in ("first", "last"):
+            x.fill_(op == "min")
+            x[0 if pattern == "first" else -1] = op != "min"
+        values = x.tolist()
+        expected = min(values) if op == "min" else max(values)
+        fn = getattr(torch, op)
+        self.assertEqual(fn(x), torch.tensor(expected, device=device))
+        out = torch.empty((), dtype=torch.int64, device=device)
+        self.assertIs(fn(x, out=out), out)
+        self.assertEqual(out.item(), int(expected))
+        self.assertEqual(fn(x, out=x[0]), torch.tensor(expected, device=device))
+
+    @parametrize("byte", [2, 127, 128, 255])
+    @parametrize("zero", [False, True])
+    def test_min_max_bool_noncanonical(self, device, byte, zero):
+        x = torch.full((33,), byte, dtype=torch.uint8, device=device).view(
+            torch.bool
+        )
+        if zero:
+            x[-1] = False
+        self.assertEqual(torch.min(x), torch.tensor(not zero, device=device))
+        self.assertEqual(torch.max(x), torch.tensor(True, device=device))
+
+    @parametrize("size", [1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 65537])
+    @parametrize("strided", [False, True])
+    @parametrize("pattern", ["zeros", "ones", "first", "last", "random"])
+    @parametrize("keepdim", [False, True])
+    def test_aminmax_bool(self, device, size, strided, pattern, keepdim):
+        x = torch.randint(0, 2, (size * 2,), dtype=torch.bool, device=device)
+        x = x[::2] if strided else x[:size]
+        if pattern != "random":
+            x.fill_(pattern == "ones")
+            if pattern in ("first", "last"):
+                x[0 if pattern == "first" else -1] = True
+        x = x.unsqueeze(0)
+        values = x.flatten().tolist()
+        shape = (1, 1) if keepdim else ()
+        expected = tuple(
+            torch.tensor(value, device=device).reshape(shape)
+            for value in (all(values), any(values))
+        )
+        self.assertEqual(tuple(torch.aminmax(x, keepdim=keepdim)), expected)
+        out = tuple(torch.empty_like(value) for value in expected)
+        actual = torch.aminmax(x, keepdim=keepdim, out=out)
+        self.assertIs(actual.min, out[0])
+        self.assertIs(actual.max, out[1])
+        self.assertEqual(tuple(actual), expected)
+        if size > 1:
+            ends = (-1, 0) if pattern == "last" else (0, -1)
+            out = tuple(x[0, i].view(shape) for i in ends)
+            actual = torch.aminmax(x, keepdim=keepdim, out=out)
+            self.assertIs(actual.min, out[0])
+            self.assertIs(actual.max, out[1])
+            self.assertEqual(tuple(actual), expected)
+
+    @parametrize("size", [33, 65537])
+    @parametrize("strided", [False, True])
+    @parametrize("byte", [2, 127, 128, 255, "mixed"])
+    @parametrize("zero", ["none", "first", "last"])
+    @parametrize("keepdim", [False, True])
+    def test_aminmax_bool_storage(self, device, size, strided, byte, zero, keepdim):
+        storage = torch.empty((size * 2,), dtype=torch.uint8, device=device)
+        storage = storage[::2] if strided else storage[:size]
+        if byte == "mixed":
+            pattern = torch.tensor(
+                [2, 127, 128, 255], dtype=torch.uint8, device=device
+            )
+            storage.copy_(pattern.repeat((size + 3) // 4)[:size])
+        else:
+            storage.fill_(byte)
+        x = storage.view(torch.bool)
+        if zero != "none":
+            x[0 if zero == "first" else -1] = False
+        shape = (1, 1) if keepdim else ()
+        expected = tuple(
+            torch.tensor(value, device=device).reshape(shape)
+            for value in (zero == "none", True)
+        )
+        actual = torch.aminmax(x.unsqueeze(0), keepdim=keepdim)
+        self.assertEqual(tuple(actual), expected)
+
+    @parametrize(
+        "shape,layout",
+        [
+            ((), "contiguous"),
+            ((0,), "contiguous"),
+            ((2, 0, 3), "contiguous"),
+            ((1,), "contiguous"),
+            ((3,), "contiguous"),
+            ((31,), "contiguous"),
+            ((33,), "contiguous"),
+            ((65537,), "contiguous"),
+            ((65537,), "strided"),
+            ((257, 257), "transpose"),
+            ((257, 257), "expand"),
+        ],
+    )
+    def test_sum_bool_global_layouts(self, device, shape, layout):
+        if layout == "strided":
+            x = torch.ones(shape[0] * 2 + 2, dtype=torch.bool, device=device)[
+                1:-1:2
+            ]
+            x[::3] = False
+        elif layout == "expand":
+            base = torch.ones(shape[-1], dtype=torch.bool, device=device)
+            base[::3] = False
+            x = base.expand(shape)
+        else:
+            x = torch.ones(shape, dtype=torch.bool, device=device)
+            x.reshape(-1)[::3] = False
+            if layout == "transpose":
+                x = x.t()
+        count = x.numel() - (x.numel() + 2) // 3
+        if layout == "expand":
+            count = shape[0] * (shape[1] - (shape[1] + 2) // 3)
+        expected = torch.tensor(count, dtype=torch.int64, device=device)
+        self.assertEqual(torch.sum(x), expected)
+        self.assertEqual(x.sum(dtype=torch.int64), expected)
+
+    @parametrize("shape", [(), (65537,)])
+    @parametrize("value", [False, True])
+    def test_sum_bool_global_uniform(self, device, shape, value):
+        x = torch.full(shape, value, dtype=torch.bool, device=device)
+        expected = torch.tensor(
+            x.numel() if value else 0, dtype=torch.int64, device=device
+        )
+        self.assertEqual(x.sum(), expected)
+        self.assertEqual(torch.sum(x, dtype=torch.int64), expected)
+
+    @parametrize("byte", [2, 128, 255])
+    def test_sum_bool_global_noncanonical(self, device, byte):
+        raw = torch.full((65537,), byte, dtype=torch.uint8, device=device)
+        raw[::3] = 0
+        x = raw.view(torch.bool)
+        expected = torch.tensor(
+            65537 - (65537 + 2) // 3, dtype=torch.int64, device=device
+        )
+        self.assertEqual(x.sum(), expected)
+        self.assertEqual(x.sum(dtype=torch.int64), expected)
+        sliced = x[::2]
+        expected_sliced = torch.tensor(
+            int((raw[::2] != 0).sum().item()), dtype=torch.int64, device=device
+        )
+        self.assertEqual(sliced.sum(), expected_sliced)
+        if torch.device(device).type == "cpu":
+            readonly_buf = bytes([byte, 0, byte, byte, 0, byte])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                readonly_sliced = torch.frombuffer(
+                    readonly_buf, dtype=torch.bool
+                )[::2]
+            self.assertEqual(
+                readonly_sliced.sum(),
+                torch.tensor(2, dtype=torch.int64, device=device),
+            )
+
+    @parametrize("alias", [False, True])
+    def test_sum_bool_global_out(self, device, alias):
+        raw = torch.ones(65536, dtype=torch.uint8, device=device)
+        raw[::3] = 0
+        x = raw.view(torch.bool)
+        out = (
+            raw.view(torch.int64)[0]
+            if alias
+            else torch.empty((), dtype=torch.int64, device=device)
+        )
+        expected = torch.tensor(
+            65536 - (65536 + 2) // 3, dtype=torch.int64, device=device
+        )
+        result = torch.ops.aten.sum.out(x, out=out)
+        self.assertIs(result, out)
+        self.assertEqual(result, expected)
+        if torch.device(device).type == "cpu" and not alias:
+            unaligned_buf = bytearray(16)
+            unaligned_out = torch.frombuffer(
+                unaligned_buf, dtype=torch.int64, count=1, offset=1
+            ).squeeze(0)
+            result_unaligned = torch.ops.aten.sum.out(x, out=unaligned_out)
+            self.assertIs(result_unaligned, unaligned_out)
+            self.assertEqual(result_unaligned, expected)
+
+    def test_sum_bool_vmap_and_keepdim(self, device):
+        batch = torch.tensor(
+            [[True, False, True], [False, True, False], [True, True, True]],
+            dtype=torch.bool,
+            device=device,
+        )
+        vmapped = torch.vmap(lambda t: t.sum())(batch)
+        self.assertEqual(
+            vmapped, torch.tensor([2, 1, 3], dtype=torch.int64, device=device)
+        )
+        kept = torch.sum(batch, dim=(0, 1), keepdim=True)
+        self.assertEqual(
+            kept, torch.tensor([[6]], dtype=torch.int64, device=device)
+        )
+
 class TestReductionsOnCPU(TestCase):
     hw_classification = HardwareClassification.CPU
 
