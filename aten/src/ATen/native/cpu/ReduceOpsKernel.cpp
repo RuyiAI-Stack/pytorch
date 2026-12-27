@@ -2,6 +2,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdint>
+#include <functional>
+
+#if defined(CPU_CAPABILITY_RVV) && defined(__riscv_v_intrinsic) && \
+    __riscv_v_intrinsic >= 12000
+#include <riscv_vector.h>
+#endif
 
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
@@ -259,6 +266,110 @@ void norm_kernel_cpu_impl(TensorIterator& iter, const double& val) {
   }
 }
 
+#if defined(CPU_CAPABILITY_RVV) && defined(__riscv_v_intrinsic) && \
+    __riscv_v_intrinsic >= 12000
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+float norm_two_rvv_block_sum_sq(const float* ptr, int64_t size) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+  const size_t vl = __riscv_vsetvlmax_e32m2();
+  const auto lanes = static_cast<int64_t>(vl);
+  // Advance a single pointer monotonically so GCC IVOPTs emits ascending
+  // (+0, +vl, +2*vl, +3*vl) vector loads for hardware stream prefetchers.
+  const auto* end4 = ptr + (size & ~(4 * lanes - 1));
+  const auto* end1 = ptr + (size & ~(lanes - 1));
+  const auto* end = ptr + size;
+  auto acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  if (ptr < end4) {
+    auto acc1 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+    auto acc2 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+    auto acc3 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+    while (ptr < end4) {
+      const auto x0 = __riscv_vle32_v_f32m2(ptr, vl);
+      ptr += vl;
+      const auto x1 = __riscv_vle32_v_f32m2(ptr, vl);
+      ptr += vl;
+      const auto x2 = __riscv_vle32_v_f32m2(ptr, vl);
+      ptr += vl;
+      const auto x3 = __riscv_vle32_v_f32m2(ptr, vl);
+      ptr += vl;
+      acc =
+          __riscv_vfadd_vv_f32m2(acc, __riscv_vfmul_vv_f32m2(x0, x0, vl), vl);
+      acc1 = __riscv_vfadd_vv_f32m2(
+          acc1, __riscv_vfmul_vv_f32m2(x1, x1, vl), vl);
+      acc2 = __riscv_vfadd_vv_f32m2(
+          acc2, __riscv_vfmul_vv_f32m2(x2, x2, vl), vl);
+      acc3 = __riscv_vfadd_vv_f32m2(
+          acc3, __riscv_vfmul_vv_f32m2(x3, x3, vl), vl);
+    }
+    acc = __riscv_vfadd_vv_f32m2(acc, acc1, vl);
+    acc = __riscv_vfadd_vv_f32m2(acc, acc2, vl);
+    acc = __riscv_vfadd_vv_f32m2(acc, acc3, vl);
+  }
+  for (; ptr < end1; ptr += vl) {
+    const auto values = __riscv_vle32_v_f32m2(ptr, vl);
+    const auto squares = __riscv_vfmul_vv_f32m2(values, values, vl);
+    acc = __riscv_vfadd_vv_f32m2(acc, squares, vl);
+  }
+  if (ptr < end) {
+    const size_t tail_vl =
+        __riscv_vsetvl_e32m2(static_cast<size_t>(end - ptr));
+    const auto values = __riscv_vle32_v_f32m2(ptr, tail_vl);
+    const auto squares = __riscv_vfmul_vv_f32m2(values, values, tail_vl);
+    acc = __riscv_vfadd_vv_f32m2_tu(acc, acc, squares, tail_vl);
+  }
+  const size_t vl_m1 = __riscv_vsetvlmax_e32m1();
+  const auto folded = __riscv_vfadd_vv_f32m1(
+      __riscv_vget_v_f32m2_f32m1(acc, 0),
+      __riscv_vget_v_f32m2_f32m1(acc, 1),
+      vl_m1);
+  const auto zero = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+  const auto sum_v = __riscv_vfredusum_vs_f32m1_f32m1(folded, zero, vl_m1);
+  return __riscv_vfmv_f_s_f32m1_f32(sum_v);
+}
+
+double norm_two_rvv_cascade_sum_sq(const float* ptr, int64_t size) {
+  // Sum 256-float blocks in RVV float32 and accumulate block sums in float64
+  // to preserve pairwise/cascade precision on large axes (#65815).
+  constexpr int64_t kCascadeBlock = 256;
+  double total_sq = 0.0;
+  int64_t offset = 0;
+  for (; offset + kCascadeBlock <= size; offset += kCascadeBlock) {
+    total_sq += static_cast<double>(
+        norm_two_rvv_block_sum_sq(ptr + offset, kCascadeBlock));
+  }
+  if (offset < size) {
+    total_sq += static_cast<double>(
+        norm_two_rvv_block_sum_sq(ptr + offset, size - offset));
+  }
+  return total_sq;
+}
+
+inline float rvv_sqrt_f32(float x) {
+  return __riscv_vfmv_f_s_f32m1_f32(
+      __riscv_vfsqrt_v_f32m1(__riscv_vfmv_s_f_f32m1(x, 1), 1));
+}
+
+inline float rvv_sqrt_f64_to_f32(double x) {
+  return static_cast<float>(__riscv_vfmv_f_s_f64m1_f64(
+      __riscv_vfsqrt_v_f64m1(__riscv_vfmv_s_f_f64m1(x, 1), 1)));
+}
+
+void norm_two_rvv_row(char* output, char* input, int64_t size) {
+  constexpr int64_t kSingleBlockThreshold = 4096;
+  const auto* in_ptr = reinterpret_cast<const float*>(input);
+  auto* out_ptr = reinterpret_cast<float*>(output);
+  if (size <= kSingleBlockThreshold) {
+    *out_ptr = rvv_sqrt_f32(norm_two_rvv_block_sum_sq(in_ptr, size));
+  } else {
+    *out_ptr = rvv_sqrt_f64_to_f32(norm_two_rvv_cascade_sum_sq(in_ptr, size));
+  }
+}
+#endif
+
 void norm_kernel_tensor_iterator_impl(
     TensorIterator& iter,
     const Scalar& p) {
@@ -274,6 +385,39 @@ void norm_kernel_tensor_iterator_impl(
     iter.output().fill_((val < 0) ? INFINITY : 0);
     return;
   }
+
+#if defined(CPU_CAPABILITY_RVV) && defined(__riscv_v_intrinsic) && \
+    __riscv_v_intrinsic >= 12000
+  if (val == 2.0 && is_reduce_lastdim(iter) && iter.input_dtype() == kFloat &&
+      iter.dtype(0) == kFloat &&
+      at::should_include_kernel_dtype("norm_cpu", kFloat) &&
+      reinterpret_cast<uintptr_t>(iter.data_ptr(1)) % alignof(float) == 0 &&
+      reinterpret_cast<uintptr_t>(iter.data_ptr(0)) % alignof(float) == 0 &&
+      __riscv_vsetvlmax_e32m2() > 0) {
+    const int64_t dim_size = iter.shape()[0];
+    const int64_t num_rows = dim_size > 0 ? (iter.numel() / dim_size) : 0;
+    if (num_rows == 1 && dim_size >= at::internal::GRAIN_SIZE) {
+      const auto* in_ptr = reinterpret_cast<const float*>(iter.data_ptr(1));
+      auto* out_ptr = reinterpret_cast<float*>(iter.data_ptr(0));
+      const double total_sq = at::parallel_reduce(
+          0,
+          dim_size,
+          at::internal::GRAIN_SIZE,
+          0.0,
+          [in_ptr](int64_t begin, int64_t end, double /*ident*/) -> double {
+            return norm_two_rvv_cascade_sum_sq(in_ptr + begin, end - begin);
+          },
+          std::plus<>{});
+      *out_ptr = rvv_sqrt_f64_to_f32(total_sq);
+      return;
+    }
+    if (num_rows >= at::get_num_threads() ||
+        iter.numel() < at::internal::GRAIN_SIZE) {
+      binary_kernel_reduce_lastdim(iter, norm_two_rvv_row);
+      return;
+    }
+  }
+#endif
 
   if (!cascade_powsum_kernel(iter, val, /*is_norm=*/true)) {
     if (iter.input_dtype() == kHalf && iter.dtype(0) == kFloat) {
