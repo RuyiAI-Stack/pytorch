@@ -155,7 +155,8 @@ namespace {
             x = generator.get();
         }
         // test counted load stores
-#if defined(CPU_CAPABILITY_VSX) || defined(CPU_CAPABILITY_ZVECTOR)
+#if defined(CPU_CAPABILITY_VSX) || defined(CPU_CAPABILITY_ZVECTOR) || \
+    defined(CPU_CAPABILITY_RVV)
         for (int i = 1; i < 2 * vec::size(); i++) {
             vec v = vec::loadu(ref_storage, i);
             v.store(storage);
@@ -169,6 +170,18 @@ namespace {
             // clear storage
             std::memset(storage, 0, b_size);
         }
+#if defined(CPU_CAPABILITY_RVV)
+        for (int64_t large_count :
+             {int64_t{32768},
+              int64_t{65535},
+              std::numeric_limits<int64_t>::max()}) {
+            vec v = vec::loadu(ref_storage, large_count);
+            v.store(storage, large_count);
+            bool cmp = (std::memcmp(ref_storage, storage, b_size) == 0);
+            ASSERT_TRUE(cmp) << "Failure Details:\nLarge Count: " << large_count;
+            std::memset(storage, 0, b_size);
+        }
+#endif
 #endif
         // testing unaligned load store
         for (size_t offset = 0; offset < b_size; offset += 1) {
@@ -736,7 +749,8 @@ namespace {
           AssertVectorized<vec>(NAME_INFO(isnan), expected, actual).check();
         }
     }
-#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
+#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64) || \
+    defined(CPU_CAPABILITY_RVV)
     TYPED_TEST(Nan, OrNanIf) {
         using vec = TypeParam;
         using VT = ValueType<TypeParam>;
@@ -824,7 +838,8 @@ namespace {
         }
       }
     }
-#if defined(CPU_CAPABILITY_SVE256) && defined(__ARM_FEATURE_BF16)
+#if (defined(CPU_CAPABILITY_SVE256) && defined(__ARM_FEATURE_BF16)) || \
+    defined(CPU_CAPABILITY_RVV)
     TEST(NanBfloat16, IsNan) {
       for (unsigned int ii = 0; ii < 0xFFFF; ++ii) {
         c10::BFloat16 val(ii, c10::BFloat16::from_bits());
@@ -1528,6 +1543,40 @@ namespace {
             return;
         } // trials;
     }
+#if defined(CPU_CAPABILITY_RVV)
+    TYPED_TEST(QuantizationTests, QuantizeNaN) {
+        using vec = TypeParam;
+        using underlying = ValueType<vec>;
+        constexpr int el_count = vfloat::size();
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        CACHE_ALIGN float unit_float_vec[el_count];
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        CACHE_ALIGN underlying actual_vals[vec::size()];
+        typename vec::float_vec_return_type float_ret;
+        for (int i = 0; i < el_count; ++i) {
+            unit_float_vec[i] = (i % 2 == 0)
+                ? std::numeric_limits<float>::quiet_NaN()
+                : -std::numeric_limits<float>::quiet_NaN();
+        }
+        for (int j = 0; j < vec::float_num_vecs(); ++j) {
+            float_ret[j] = vfloat::loadu(unit_float_vec);
+        }
+        const int32_t zero_points[] = {
+            0,
+            13,
+            static_cast<int32_t>(std::numeric_limits<underlying>::min()),
+            static_cast<int32_t>(std::numeric_limits<underlying>::max())};
+        for (int32_t zp : zero_points) {
+            auto actual = vec::quantize(float_ret, 0.5f, zp, 2.0f);
+            actual.store(actual_vals);
+            for (int k = 0; k < vec::size(); ++k) {
+                ASSERT_EQ(actual_vals[k], underlying{0})
+                    << "NaN quantization mismatch for zero_point=" << zp
+                    << " lane=" << k;
+            }
+        }
+    }
+#endif
 #if (defined(CPU_CAPABILITY_AVX2) ||  defined(CPU_CAPABILITY_AVX512))  && !defined(_MSC_VER)
     // This test case aims to test at::vec::QuantizeAvx512 and
     // at::vec::QuantizeAVX2 which do not support CPU_CAPABILITY_DEFAULT case
@@ -2766,6 +2815,187 @@ namespace {
 
     #undef TEST_MASK_CAST
     #undef TEST_MASK_CAST_N
+    }
+#endif
+#if defined(CPU_CAPABILITY_RVV)
+    template <typename T>
+    void check_rvv_int_div_edges() {
+        using Vec = at::vec::Vectorized<T>;
+        constexpr int kLanes = Vec::size();
+        CACHE_ALIGN T a_buf[kLanes];
+        CACHE_ALIGN T b_buf[kLanes];
+        CACHE_ALIGN T out_buf[kLanes];
+        for (int i = 0; i < kLanes; ++i) {
+            a_buf[i] = static_cast<T>(i * 7 + 3);
+            b_buf[i] = static_cast<T>(0);
+        }
+        a_buf[0] = static_cast<T>(0);
+        if constexpr (std::is_signed_v<T>) {
+            a_buf[1] = std::numeric_limits<T>::min();
+            b_buf[1] = static_cast<T>(-1);
+            if (kLanes > 2) {
+                a_buf[2] = std::numeric_limits<T>::min();
+                b_buf[2] = static_cast<T>(1);
+            }
+            if (kLanes > 3) {
+                a_buf[3] = static_cast<T>(7);
+                b_buf[3] = static_cast<T>(-3);
+            }
+        } else {
+            a_buf[1] = std::numeric_limits<T>::max();
+            b_buf[1] = static_cast<T>(2);
+        }
+        Vec res = Vec::loadu(a_buf) / Vec::loadu(b_buf);
+        res.store(out_buf);
+        ASSERT_EQ(out_buf[0], static_cast<T>(-1));
+        if constexpr (std::is_signed_v<T>) {
+            ASSERT_EQ(out_buf[1], std::numeric_limits<T>::min());
+            if (kLanes > 2) {
+                ASSERT_EQ(out_buf[2], std::numeric_limits<T>::min());
+            }
+            if (kLanes > 3) {
+                ASSERT_EQ(out_buf[3], static_cast<T>(-2));
+            }
+            for (int i = 4; i < kLanes; ++i) {
+                ASSERT_EQ(out_buf[i], static_cast<T>(-1));
+            }
+        } else {
+            ASSERT_EQ(
+                out_buf[1],
+                static_cast<T>(std::numeric_limits<T>::max() / 2));
+            for (int i = 2; i < kLanes; ++i) {
+                ASSERT_EQ(out_buf[i], static_cast<T>(-1));
+            }
+        }
+    }
+
+    TEST(RVVEdgeCases, SafeIntDivAndFloatToInt) {
+        check_rvv_int_div_edges<int64_t>();
+        check_rvv_int_div_edges<int32_t>();
+        check_rvv_int_div_edges<int16_t>();
+        check_rvv_int_div_edges<int8_t>();
+        check_rvv_int_div_edges<uint8_t>();
+
+        constexpr int32_t kI32Min = std::numeric_limits<int32_t>::min();
+        constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
+        CACHE_ALIGN const float f_in[11] = {
+            0.0f,
+            -3.75f,
+            42.9f,
+            -2147483648.0f,
+            2147483520.0f,
+            2147483648.0f,
+            1.0e20f,
+            -1.0e20f,
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN()};
+        const int32_t i32_exp[11] = {
+            0,
+            -3,
+            42,
+            kI32Min,
+            2147483520,
+            kI32Max,
+            kI32Max,
+            kI32Min,
+            kI32Max,
+            kI32Min,
+            kI32Max};
+        CACHE_ALIGN int32_t i32_out[11] = {};
+        at::vec::convert(f_in, i32_out, 11);
+        for (int i = 0; i < 11; ++i) {
+            ASSERT_EQ(i32_out[i], i32_exp[i]) << "f32->i32 lane=" << i;
+        }
+        CACHE_ALIGN int32_t i32_vec_out[8] = {};
+        at::vec::convert_to_int_of_same_size<float>(
+            at::vec::Vectorized<float>::loadu(f_in + 3))
+            .store(i32_vec_out);
+        for (int i = 0; i < 8; ++i) {
+            ASSERT_EQ(i32_vec_out[i], i32_exp[i + 3]) << "same_size f32 lane=" << i;
+        }
+        at::vec::convert<int32_t>(at::vec::Vectorized<float>::loadu(f_in + 3))
+            .store(i32_vec_out);
+        for (int i = 0; i < 8; ++i) {
+            ASSERT_EQ(i32_vec_out[i], i32_exp[i + 3]) << "VecConvert f32 lane=" << i;
+        }
+
+        constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+        CACHE_ALIGN const double d_in[7] = {
+            0.0,
+            -9.875,
+            -9223372036854775808.0,
+            9223372036854774784.0,
+            9223372036854775808.0,
+            -std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::quiet_NaN()};
+        const int64_t i64_exp[7] = {
+            0,
+            -9,
+            kI64Min,
+            9223372036854774784LL,
+            kI64Max,
+            kI64Min,
+            kI64Max};
+        CACHE_ALIGN int64_t i64_out[7] = {};
+        at::vec::convert(d_in, i64_out, 7);
+        for (int i = 0; i < 7; ++i) {
+            ASSERT_EQ(i64_out[i], i64_exp[i]) << "f64->i64 lane=" << i;
+        }
+        CACHE_ALIGN int64_t i64_vec_out[4] = {};
+        at::vec::convert_to_int_of_same_size<double>(
+            at::vec::Vectorized<double>::loadu(d_in + 3))
+            .store(i64_vec_out);
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_EQ(i64_vec_out[i], i64_exp[i + 3]) << "same_size f64 lane=" << i;
+        }
+
+        // Single-rounding FMA accuracy across fmadd/fmsub/fnmadd/fnmsub even
+        // when compiled with -ffp-contract=off.
+        using VecF = at::vec::Vectorized<float>;
+        const float fa = 1.0f + std::ldexp(1.0f, -23);
+        const float fc = 1.0f + std::ldexp(1.0f, -22);
+        const float ftail = std::ldexp(1.0f, -46);
+        CACHE_ALIGN float fout[VecF::size()] = {};
+        at::vec::fmadd(VecF(fa), VecF(fa), VecF(-fc)).store(fout);
+        for (int i = 0; i < VecF::size(); ++i) {
+            ASSERT_EQ(fout[i], ftail) << "fmadd f32 lane=" << i;
+        }
+        at::vec::fmsub(VecF(fa), VecF(fa), VecF(fc)).store(fout);
+        for (int i = 0; i < VecF::size(); ++i) {
+            ASSERT_EQ(fout[i], ftail) << "fmsub f32 lane=" << i;
+        }
+        at::vec::fnmadd(VecF(fa), VecF(fa), VecF(fc)).store(fout);
+        for (int i = 0; i < VecF::size(); ++i) {
+            ASSERT_EQ(fout[i], -ftail) << "fnmadd f32 lane=" << i;
+        }
+        at::vec::fnmsub(VecF(fa), VecF(fa), VecF(-fc)).store(fout);
+        for (int i = 0; i < VecF::size(); ++i) {
+            ASSERT_EQ(fout[i], -ftail) << "fnmsub f32 lane=" << i;
+        }
+
+        using VecD = at::vec::Vectorized<double>;
+        const double da = 1.0 + std::ldexp(1.0, -52);
+        const double dc = 1.0 + std::ldexp(1.0, -51);
+        const double dtail = std::ldexp(1.0, -104);
+        CACHE_ALIGN double dout[VecD::size()] = {};
+        at::vec::fmadd(VecD(da), VecD(da), VecD(-dc)).store(dout);
+        for (int i = 0; i < VecD::size(); ++i) {
+            ASSERT_EQ(dout[i], dtail) << "fmadd f64 lane=" << i;
+        }
+        at::vec::fmsub(VecD(da), VecD(da), VecD(dc)).store(dout);
+        for (int i = 0; i < VecD::size(); ++i) {
+            ASSERT_EQ(dout[i], dtail) << "fmsub f64 lane=" << i;
+        }
+        at::vec::fnmadd(VecD(da), VecD(da), VecD(dc)).store(dout);
+        for (int i = 0; i < VecD::size(); ++i) {
+            ASSERT_EQ(dout[i], -dtail) << "fnmadd f64 lane=" << i;
+        }
+        at::vec::fnmsub(VecD(da), VecD(da), VecD(-dc)).store(dout);
+        for (int i = 0; i < VecD::size(); ++i) {
+            ASSERT_EQ(dout[i], -dtail) << "fnmsub f64 lane=" << i;
+        }
     }
 #endif
 #else
