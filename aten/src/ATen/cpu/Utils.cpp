@@ -5,6 +5,13 @@
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__riscv) && (__riscv_xlen == 64)
+#include <cctype>
+#include <cstdint>
+#include <fstream>
+#include <string_view>
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace at::cpu {
@@ -29,6 +36,17 @@ std::unordered_map<std::string, c10::IValue> get_cpu_capabilities() {
   std::unordered_map<std::string, c10::IValue> capabilities;
 
   capabilities["architecture"] = std::string(get_cpu_architecture());
+#if defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+  const bool has_rvv = is_rvv_supported();
+  capabilities["rvv"] = has_rvv;
+  if (has_rvv) {
+    unsigned long vlenb = 0;
+    // Read unprivileged CSR vlenb (0xC22) via base Zicsr encoding so this
+    // compiles even when ATen itself is built with -march=rv64gc.
+    __asm__("csrr %0, 0xc22" : "=r"(vlenb));
+    capabilities["rvv_max_length"] = static_cast<int64_t>(vlenb * 8);
+  }
+#endif
 
 #if !defined(__s390x__) && !defined(__powerpc__)
   if (!cpuinfo_initialize()) {
@@ -186,6 +204,209 @@ std::unordered_map<std::string, c10::IValue> get_cpu_capabilities() {
 bool is_avx512_vnni_supported() {
 #if !defined(__s390x__) && !defined(__powerpc__)
   return cpuinfo_initialize() && cpuinfo_has_x86_avx512vnni();
+#else
+  return false;
+#endif
+}
+
+#if defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+namespace {
+
+struct RiscvHwprobePair {
+  int64_t key;
+  uint64_t value;
+};
+
+bool isa_line_has_ratified_rvv(std::string_view isa) {
+  while (!isa.empty() && (isa.front() == ' ' || isa.front() == '\t')) {
+    isa.remove_prefix(1);
+  }
+  while (!isa.empty() &&
+         (isa.back() == ' ' || isa.back() == '\t' || isa.back() == '\r' ||
+          isa.back() == '\n')) {
+    isa.remove_suffix(1);
+  }
+  if (isa.empty()) {
+    return false;
+  }
+
+  size_t pos = 0;
+  size_t tok_idx = 0;
+  while (pos <= isa.size()) {
+    const size_t next = isa.find('_', pos);
+    const std::string_view tok = (next == std::string_view::npos)
+        ? isa.substr(pos)
+        : isa.substr(pos, next - pos);
+    if (tok_idx == 0) {
+      // Ratified RISC-V profiles >= 23 (e.g. rva23u64, rva23s64, rvb23u64)
+      // mandate RVV 1.0 without listing single-letter 'v' in the base token.
+      if (tok.size() >= 7 && (tok[0] == 'r' || tok[0] == 'R') &&
+          (tok[1] == 'v' || tok[1] == 'V') &&
+          (tok[2] == 'a' || tok[2] == 'A' || tok[2] == 'b' || tok[2] == 'B')) {
+        size_t idx = 3;
+        size_t profile_ver = 0;
+        while (idx < tok.size() && tok[idx] >= '0' && tok[idx] <= '9') {
+          profile_ver = profile_ver * 10 + static_cast<size_t>(tok[idx] - '0');
+          ++idx;
+        }
+        if (idx > 3 && idx + 3 == tok.size() &&
+            (tok[idx] == 'u' || tok[idx] == 'U' || tok[idx] == 's' ||
+             tok[idx] == 'S') &&
+            tok.substr(idx + 1, 2) == "64" && profile_ver >= 23) {
+          return true;
+        }
+      }
+      if (tok.size() >= 4 &&
+          (tok.substr(0, 4) == "rv64" || tok.substr(0, 4) == "RV64")) {
+        for (size_t i = 4; i < tok.size(); ++i) {
+          const char c = static_cast<char>(
+              std::tolower(static_cast<unsigned char>(tok[i])));
+          if (c == 'z' || c == 's' || c == 'x') {
+            break;
+          }
+          if (c == 'v') {
+            // Reject pre-1.0 draft vector strings such as "rv64imafdcv0p7" or
+            // "rv64gcv0", while accepting "rv64gcv", "rv64gcv1", "rv64gcv1p0".
+            size_t j = i + 1;
+            if (j < tok.size() && tok[j] >= '0' && tok[j] <= '9') {
+              size_t major = 0;
+              while (j < tok.size() && tok[j] >= '0' && tok[j] <= '9') {
+                major = major * 10 + static_cast<size_t>(tok[j] - '0');
+                ++j;
+              }
+              return major >= 1;
+            }
+            return true;
+          }
+        }
+      }
+    } else if (!tok.empty()) {
+      const char c0 = static_cast<char>(
+          std::tolower(static_cast<unsigned char>(tok.front())));
+      if (c0 == 'v') {
+        if (tok.size() == 1) {
+          return true;
+        }
+        size_t i = 1;
+        size_t major = 0;
+        bool has_major = false;
+        while (i < tok.size() && tok[i] >= '0' && tok[i] <= '9') {
+          major = major * 10 + static_cast<size_t>(tok[i] - '0');
+          has_major = true;
+          ++i;
+        }
+        if (has_major && i == tok.size()) {
+          return major >= 1;
+        }
+        if (has_major && i + 1 < tok.size() &&
+            (tok[i] == 'p' || tok[i] == 'P')) {
+          ++i;
+          bool has_minor = false;
+          while (i < tok.size() && tok[i] >= '0' && tok[i] <= '9') {
+            has_minor = true;
+            ++i;
+          }
+          if (has_minor && i == tok.size()) {
+            return major >= 1;
+          }
+        }
+      }
+    }
+    if (next == std::string_view::npos) {
+      break;
+    }
+    pos = next + 1;
+    ++tok_idx;
+  }
+  return false;
+}
+
+bool detect_rvv_1_0() {
+#ifdef __NR_riscv_hwprobe
+  constexpr long kNrRiscvHwprobe = __NR_riscv_hwprobe;
+#else
+  constexpr long kNrRiscvHwprobe = 258;
+#endif
+  constexpr int64_t kRiscvHwprobeKeyImaExt0 = 4;
+  constexpr uint64_t kRiscvHwprobeImaV = 1ULL << 2;
+
+  // Prefer Linux 6.5+ riscv_hwprobe across all online CPUs: mainline kernels
+  // set RISCV_HWPROBE_IMA_V strictly for ratified RVV 1.0, avoiding false
+  // positives on vendor 5.10/5.15 BSP kernels that set AT_HWCAP 'V' for draft
+  // RVV 0.7.1 (e.g. SG2042 / TH1520 / D1).
+  RiscvHwprobePair pair{kRiscvHwprobeKeyImaExt0, 0};
+  if (syscall(
+          kNrRiscvHwprobe,
+          &pair,
+          size_t{1},
+          size_t{0},
+          static_cast<unsigned long*>(nullptr),
+          0U) == 0 &&
+      pair.key == kRiscvHwprobeKeyImaExt0) {
+    return (pair.value & kRiscvHwprobeImaV) != 0;
+  }
+
+  constexpr unsigned long kRiscvHwcapIsaV = 1UL << ('V' - 'A');
+  if ((getauxval(AT_HWCAP) & kRiscvHwcapIsaV) == 0) {
+    return false;
+  }
+
+  // Fallback when riscv_hwprobe is unavailable (e.g. older QEMU user-mode or
+  // pre-6.5 kernels): reject if /proc/cpuinfo reports any RISC-V hart without
+  // ratified RVV 1.0 (such as "v0p7").
+  std::ifstream cpuinfo("/proc/cpuinfo");
+  std::string line;
+  while (std::getline(cpuinfo, line)) {
+    std::string_view sv(line);
+    const size_t colon = sv.find(':');
+    if (colon == std::string_view::npos) {
+      continue;
+    }
+    std::string_view key = sv.substr(0, colon);
+    while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+      key.remove_suffix(1);
+    }
+    if (key == "isa" || key == "hart isa") {
+      std::string_view val = sv.substr(colon + 1);
+      while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+        val.remove_prefix(1);
+      }
+      if (val.size() >= 2 &&
+          (val.substr(0, 2) == "rv" || val.substr(0, 2) == "RV") &&
+          !isa_line_has_ratified_rvv(val)) {
+        return false;
+      }
+    }
+  }
+
+  // Confirm RVV 1.0 vsetvli accepts vta/vma (zimm=0x0c0: e8, m1, ta, ma)
+  // without setting vill (sign bit of vtype; RVV 0.7.1 treats bits [7:6] as
+  // reserved and sets vill=1). Use rd=t0 (x5), rs1=x0 so vsetvli sets vl=VLMAX
+  // unconditionally; rd=x0, rs1=x0 would require preserving VLMAX and set
+  // vill=1 on a fresh thread whose initial vtype has vill=1 (RVV 1.0 §6.2).
+  long vtype = -1;
+  __asm__ volatile(
+      ".word 0x0c0072d7\n\t" // vsetvli t0, zero, e8, m1, ta, ma
+      "csrr %0, 0xc21"
+      : "=r"(vtype)
+      :
+      : "t0"
+#if defined(__riscv_vector) || defined(__riscv_v)
+        ,
+        "vl",
+        "vtype"
+#endif
+  );
+  return vtype >= 0;
+}
+
+} // namespace
+#endif
+
+bool is_rvv_supported() {
+#if defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+  static const bool supported = detect_rvv_1_0();
+  return supported;
 #else
   return false;
 #endif
