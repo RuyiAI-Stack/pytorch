@@ -168,6 +168,51 @@ struct VecReduceAllSIMD<float, Op> {
 #endif // defined(__aarch64__) && !defined(C10_MOBILE) && !defined(__CUDACC__)
        // && defined(CPU_CAPABILITY_SVE256)
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(__CUDACC__)
+template <typename Op>
+struct VecReduceAllSIMD<float, Op> {
+  static inline float apply(
+      const Op& vec_fun,
+      const Vectorized<float>& acc_vec) {
+    using Vec = Vectorized<float>;
+    Vec v = acc_vec;
+    vfloat32_rvv r = v;
+    Vec v1 = __builtin_shufflevector(r, r, 4, 5, 6, 7, 0, 1, 2, 3);
+    v = vec_fun(v, v1);
+    r = v;
+    v1 = __builtin_shufflevector(r, r, 2, 3, 0, 1, 6, 7, 4, 5);
+    v = vec_fun(v, v1);
+    r = v;
+    v1 = __builtin_shufflevector(r, r, 1, 0, 3, 2, 5, 4, 7, 6);
+    v = vec_fun(v, v1);
+    r = v;
+    float out;
+    std::memcpy(&out, &r, sizeof(out));
+    return out;
+  }
+};
+
+template <typename Op>
+struct VecReduceAllSIMD<double, Op> {
+  static inline double apply(
+      const Op& vec_fun,
+      const Vectorized<double>& acc_vec) {
+    using Vec = Vectorized<double>;
+    Vec v = acc_vec;
+    vfloat64_rvv r = v;
+    Vec v1 = __builtin_shufflevector(r, r, 2, 3, 0, 1);
+    v = vec_fun(v, v1);
+    r = v;
+    v1 = __builtin_shufflevector(r, r, 1, 0, 3, 2);
+    v = vec_fun(v, v1);
+    r = v;
+    double out;
+    std::memcpy(&out, &r, sizeof(out));
+    return out;
+  }
+};
+#endif // defined(CPU_CAPABILITY_RVV) && !defined(__CUDACC__)
+
 template <typename scalar_t, typename Op>
 inline scalar_t vec_reduce_all(
     const Op& vec_fun,

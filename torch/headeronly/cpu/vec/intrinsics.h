@@ -47,4 +47,8 @@
 #elif defined(__GNUC__) && defined(__SPE__)
 /* GCC-compatible compiler, targeting PowerPC with SPE */
 #include <spe.h>
+#elif (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+/* GCC or Clang-compatible compiler, targeting RISC-V Vector (RVV v0.12+) */
+#include <riscv_vector.h>
 #endif
