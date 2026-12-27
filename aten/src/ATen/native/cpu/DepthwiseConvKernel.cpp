@@ -13,7 +13,10 @@
 
 #ifdef __ARM_NEON__
 #include <arm_neon.h>
-#elif defined(__riscv_v_intrinsic) && __riscv_v_intrinsic>=12000
+#elif (defined(CPU_CAPABILITY_RVV) || !defined(HAVE_RVV_CPU_DEFINITION)) && \
+    defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+#include <algorithm>
+#include <cmath>
 #include <riscv_vector.h>
 #endif
 
@@ -244,224 +247,216 @@ void convolution_depthwise3x3_winograd_impl(
   }
 }
 
-#elif defined(__riscv_v_intrinsic) && __riscv_v_intrinsic>=12000
+#elif (defined(CPU_CAPABILITY_RVV) || !defined(HAVE_RVV_CPU_DEFINITION)) && \
+    defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
 
-inline void winograd_f2k3_input_transform_inplace__rvv(
-    vfloat32m1x4_t* input_tile_val) {
-  const vfloat32m1_t d0 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 0);
-  const vfloat32m1_t d1 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 1);
-  const vfloat32m1_t d2 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 2);
-  const vfloat32m1_t d3 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 3);
-
-  const vfloat32m1_t wd0 = __riscv_vfsub_vv_f32m1(d0, d2, 4);
-  const vfloat32m1_t wd1 = __riscv_vfadd_vv_f32m1(d1, d2, 4);
-  const vfloat32m1_t wd2 = __riscv_vfsub_vv_f32m1(d2, d1, 4);
-  const vfloat32m1_t wd3 = __riscv_vfsub_vv_f32m1(d1, d3, 4);
-  /* GCC 14.2 (RISC-V RVV) ICE workaround:
-   * Avoid single-statement read-modify-write on MEM_REF like:
-   *   *input_tile_val =
-   *     __riscv_vset_v_f32m1_f32m1x4(*input_tile_val, idx, val);
-   * This triggers an ICE during GIMPLE lower (gsi_replace / riscv_gimple_fold_builtin)
-   * with -march=rv64gcv. Use a temporary then write back.
-   * Do NOT refactor into the single-statement form. Clang is unaffected.
-   */
-  vfloat32m1x4_t tmp_input_tile_val = *input_tile_val;
-  tmp_input_tile_val = __riscv_vset_v_f32m1_f32m1x4(tmp_input_tile_val, 0, wd0);
-  tmp_input_tile_val = __riscv_vset_v_f32m1_f32m1x4(tmp_input_tile_val, 1, wd1);
-  tmp_input_tile_val = __riscv_vset_v_f32m1_f32m1x4(tmp_input_tile_val, 2, wd2);
-  tmp_input_tile_val = __riscv_vset_v_f32m1_f32m1x4(tmp_input_tile_val, 3, wd3);
-  *input_tile_val = tmp_input_tile_val;
+inline float depthwise3x3_pixel_scalar__rvv(
+    const Arguments& args,
+    const float* const input,
+    const float* const kernel,
+    const float bias_val,
+    const int64_t orow,
+    const int64_t ocol) {
+  float acc = bias_val;
+  const int64_t ir_base = orow - args.pad_rows;
+  const int64_t ic_base = ocol - args.pad_cols;
+  for (const auto kr : c10::irange(3)) {
+    const int64_t ir = ir_base + kr;
+    if (ir >= 0 && ir < args.in_rows) {
+      const float* const in_row = input + ir * args.in_cols;
+      const float* const k_row = kernel + kr * 3;
+      for (const auto kc : c10::irange(3)) {
+        const int64_t ic = ic_base + kc;
+        if (ic >= 0 && ic < args.in_cols) {
+          acc = std::fma(in_row[ic], k_row[kc], acc);
+        }
+      }
+    }
+  }
+  return acc;
 }
 
-inline void winograd_f2k3_output_transform_inplace__rvv(
-    vfloat32m1x4_t* input_tile_val) {
-  const vfloat32m1_t m0 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 0);
-  const vfloat32m1_t m1 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 1);
-  const vfloat32m1_t m2 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 2);
-  const vfloat32m1_t m3 = __riscv_vget_v_f32m1x4_f32m1(*input_tile_val, 3);
+inline void depthwise3x3_single_row__rvv(
+    const Arguments& args,
+    const float* const input,
+    const float* const kernel,
+    const float bias_val,
+    float* const out_row,
+    const int64_t orow,
+    const int64_t ocol_start,
+    const int64_t ocol_end) {
+  if (ocol_start >= ocol_end) {
+    for (const auto ocol : c10::irange(args.out_cols)) {
+      out_row[ocol] = depthwise3x3_pixel_scalar__rvv(
+          args, input, kernel, bias_val, orow, ocol);
+    }
+    return;
+  }
 
-  const vfloat32m1_t m0_plus_m1 = __riscv_vfadd_vv_f32m1(m0, m1, 4);
-  const vfloat32m1_t wm0 = __riscv_vfadd_vv_f32m1(m0_plus_m1, m2, 4);
-  const vfloat32m1_t m1_sub_m2 = __riscv_vfsub_vv_f32m1(m1, m2, 4);
-  const vfloat32m1_t wm1 = __riscv_vfsub_vv_f32m1(m1_sub_m2, m3, 4);
-  /* GCC 14.2 (RISC-V RVV) ICE workaround — see note above.
-   * Keep the temporary + write-back pattern to avoid ICE.
-   * Do NOT rewrite into:
-   *   *input_tile_val = __riscv_vset_v_f32m1_f32m1x4(*input_tile_val, idx, val);
-   */
-  vfloat32m1x4_t tmp_output_tile_val = *input_tile_val;
-  tmp_output_tile_val = __riscv_vset_v_f32m1_f32m1x4(tmp_output_tile_val, 0, wm0);
-  tmp_output_tile_val = __riscv_vset_v_f32m1_f32m1x4(tmp_output_tile_val, 1, wm1);
-  *input_tile_val = tmp_output_tile_val;
+  for (const auto ocol : c10::irange(0, ocol_start)) {
+    out_row[ocol] = depthwise3x3_pixel_scalar__rvv(
+        args, input, kernel, bias_val, orow, ocol);
+  }
+
+  const int64_t ir_base = orow - args.pad_rows;
+  int64_t ocol = ocol_start;
+  while (ocol < ocol_end) {
+    const size_t vl =
+        __riscv_vsetvl_e32m4(static_cast<size_t>(ocol_end - ocol));
+    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(bias_val, vl);
+    const int64_t ic = ocol - args.pad_cols;
+    for (const auto kr : c10::irange(3)) {
+      const int64_t ir = ir_base + kr;
+      if (ir >= 0 && ir < args.in_rows) {
+        const float* const in_ptr = input + ir * args.in_cols + ic;
+        const float* const k_row = kernel + kr * 3;
+        const vfloat32m4_t x0 = __riscv_vle32_v_f32m4(in_ptr, vl);
+        const vfloat32m4_t x1 = __riscv_vle32_v_f32m4(in_ptr + 1, vl);
+        const vfloat32m4_t x2 = __riscv_vle32_v_f32m4(in_ptr + 2, vl);
+        acc = __riscv_vfmacc_vf_f32m4(acc, k_row[0], x0, vl);
+        acc = __riscv_vfmacc_vf_f32m4(acc, k_row[1], x1, vl);
+        acc = __riscv_vfmacc_vf_f32m4(acc, k_row[2], x2, vl);
+      }
+    }
+    __riscv_vse32_v_f32m4(out_row + ocol, acc, vl);
+    ocol += static_cast<int64_t>(vl);
+  }
+
+  for (const auto ocol_tail : c10::irange(ocol_end, args.out_cols)) {
+    out_row[ocol_tail] = depthwise3x3_pixel_scalar__rvv(
+        args, input, kernel, bias_val, orow, ocol_tail);
+  }
 }
 
-inline vfloat32m1_t
-vmuladdq_f32(const vfloat32m1_t c, const vfloat32m1_t a, const vfloat32m1_t b) {
-  return __riscv_vfmacc_vv_f32m1(c, a, b, 4);
-}
-
-inline vfloat32m1_t
-vmulsubq_f32(const vfloat32m1_t c, const vfloat32m1_t a, const vfloat32m1_t b) {
-  return __riscv_vfnmsac_vv_f32m1(c, a, b, 4);
-}
-
-inline void winograd_f2k3_kernel_transform__rvv(
-    const vfloat32m1_t g0,
-    const vfloat32m1_t g1,
-    const vfloat32m1_t g2,
-    vfloat32m1x4_t* const transform) {
-  const vfloat32m1_t const_half = __riscv_vfmv_v_f_f32m1(0.5f, 4);
-  const vfloat32m1_t g0_plus_g2 = __riscv_vfadd_vv_f32m1(g0, g2, 4);
-  vfloat32m1_t half_g0_plus_g2 =  __riscv_vfmul_vv_f32m1(const_half, g0_plus_g2, 4);
-  /* GCC 14.2 (RISC-V RVV) ICE workaround — see note above.
-   * Keep the temporary + write-back pattern to avoid ICE.
-   * Do NOT rewrite into:
-   *   *transform = __riscv_vset_v_f32m1_f32m1x4(*transform, idx, val);
-   */
-  vfloat32m1x4_t tmp_transform = *transform;
-  tmp_transform = __riscv_vset_v_f32m1_f32m1x4(tmp_transform, 0, g0);
-  tmp_transform = __riscv_vset_v_f32m1_f32m1x4(tmp_transform, 1, vmuladdq_f32(half_g0_plus_g2, const_half, g1));
-  tmp_transform = __riscv_vset_v_f32m1_f32m1x4(tmp_transform, 2, vmulsubq_f32(half_g0_plus_g2, const_half, g1));
-  tmp_transform = __riscv_vset_v_f32m1_f32m1x4(tmp_transform, 3, g2);
-  *transform = tmp_transform;
-}
-
-inline vfloat32m1x4_t v4f_transpose4x4__rvv(const vfloat32m1x4_t m) {
-  vfloat32m1x4_t ret;
-  __riscv_vsseg4e32_v_f32m1x4((float*)(&ret), m, 4);
-  return ret;
-}
-
+// Vector-length-agnostic 2-row-fused sliding-window RVV 3x3 depthwise kernel.
+// Avoids fixed vl=4 segmented tuple transposes (vsseg4e32) and utilizes full
+// LMUL=4 vector width across all VLEN >= 128 while sharing input rows r1 & r2
+// in registers across adjacent output rows.
 void convolution_depthwise3x3_winograd_impl(
     const Arguments& args,
     const float* const input,
     const float* const kernel,
     const float* const bias,
     float* const output) {
-
-  vbool32_t mask = __riscv_vreinterpret_v_u32m1_b32(__riscv_vmv_v_x_u32m1((uint32_t)(1 << 1),2));
-  const vfloat32m1_t vbias = __riscv_vfmerge_vfm_f32m1(__riscv_vfmv_v_f_f32m1(0.0, 4), *bias, mask, 4);
-  vfloat32m1x4_t kernel_tile;
-
-  {
-    const vfloat32m1_t g0 = __riscv_vle32_v_f32m1(kernel, 4);
-    const vfloat32m1_t g1 = __riscv_vle32_v_f32m1(kernel + 3, 4);
-    // g2[3] is junk
-    vfloat32m1_t a_slidedown = __riscv_vslidedown_vx_f32m1(__riscv_vle32_v_f32m1(kernel + 5, 4), 1, 4);
-    const vfloat32m1_t g2 =
-          __riscv_vslideup_vx_f32m1(a_slidedown, __riscv_vle32_v_f32m1(kernel + 5, 4), 3, 4);
-    vfloat32m1x4_t w;
-
-    winograd_f2k3_kernel_transform__rvv(
-        g0, g1, g2, &w);
-
-    w = v4f_transpose4x4__rvv(w);
-
-    winograd_f2k3_kernel_transform__rvv(
-        __riscv_vget_v_f32m1x4_f32m1(w, 0),
-        __riscv_vget_v_f32m1x4_f32m1(w, 1),
-        __riscv_vget_v_f32m1x4_f32m1(w, 2),
-        &kernel_tile);
-
+  if (args.out_rows <= 0 || args.out_cols <= 0) {
+    return;
   }
 
-#define TILE                                                                   \
-  winograd_f2k3_input_transform_inplace__rvv(                                  \
-      &input_tile);                                                            \
-  input_tile = v4f_transpose4x4__rvv(input_tile);                              \
-  winograd_f2k3_input_transform_inplace__rvv(                                  \
-      &input_tile);                                                            \
-                                                                               \
-  for (const auto row : c10::irange(4)) {                                      \
-    vfloat32m1_t input_mul_kernel =                                            \
-         __riscv_vfmul_vv_f32m1(                                               \
-           __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 4),            \
-           __riscv_vle32_v_f32m1((float*)&kernel_tile + row * 4, 4),           \
-           4);                                                                 \
-    __riscv_vse32_v_f32m1(                                                     \
-      (float*)&input_tile + row * 4,                                           \
-      input_mul_kernel,                                                        \
-      4);                                                                      \
-  }                                                                            \
-                                                                               \
-  vfloat32m1_t val = __riscv_vget_v_f32m1x4_f32m1(input_tile, 1);              \
-  vfloat32m1_t val_add_vbias =  __riscv_vfadd_vv_f32m1(val, vbias, 4);         \
-  input_tile = __riscv_vset_v_f32m1_f32m1x4(input_tile, 1, val_add_vbias);     \
-  winograd_f2k3_output_transform_inplace__rvv(                                 \
-      &input_tile);                                                            \
-  input_tile = v4f_transpose4x4__rvv(input_tile);                              \
-  winograd_f2k3_output_transform_inplace__rvv(                                 \
-      &input_tile)
+  const float bias_val = *bias;
+  const float k00 = kernel[0];
+  const float k01 = kernel[1];
+  const float k02 = kernel[2];
+  const float k10 = kernel[3];
+  const float k11 = kernel[4];
+  const float k12 = kernel[5];
+  const float k20 = kernel[6];
+  const float k21 = kernel[7];
+  const float k22 = kernel[8];
 
-  // Non-padded regime.
+  const int64_t ocol_start = std::max<int64_t>(0, args.pad_cols);
+  const int64_t ocol_end =
+      std::min<int64_t>(args.out_cols, args.in_cols + args.pad_cols - 2);
 
-  // Iterate over non-padded output tiles.
-  // TODO: avoid spilling W by breaking out the non-padded vs padded case.
-  for (int64_t oth = 0; oth < (args.out_rows + 1) / 2; ++oth) {
-    for (int64_t otw = 0; otw < (args.out_cols + 1) / 2; ++otw) {
-      // load input tile for [oth, otw];
-      int64_t ih = oth * 2 - args.pad_rows;
-      int64_t iw = otw * 2 - args.pad_cols;
-      // fast-path, all accesses in-bounds
-      if (ih >= 0 && iw >= 0 && ih + 3 < args.in_rows &&
-                  iw + 3 < args.in_cols && 2 * oth + 1 < args.out_rows &&
-                  2 * otw + 1 < args.out_cols) [[likely]] {
-        vfloat32m1x4_t input_tile;
-        for (const auto row : c10::irange(4)) {
-          __riscv_vse32_v_f32m1(
-            (float*)&input_tile + row * 4,
-            __riscv_vle32_v_f32m1(input + (ih + row) * args.in_cols + iw, 4),
-            4);
-        }
-
-        TILE;
-
-        for (const auto row : c10::irange(2)) {
-          __riscv_vse32_v_f32m1(
-              output + (oth * 2 + row) * args.out_cols + otw * 2,
-              __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 2),
-              2);
-        }
-      } else {
-        float block[4][4];
-        for (const auto row : c10::irange(4)) {
-          for (const auto col : c10::irange(4)) {
-            if (ih + row >= 0 && iw + col >= 0 && ih + row < args.in_rows &&
-                iw + col < args.in_cols) {
-              block[row][col] = input[(ih + row) * args.in_cols + iw + col];
-            } else {
-              block[row][col] = 0.0;
-            }
-          }
-        }
-
-        vfloat32m1x4_t input_tile;
-        for (const auto row : c10::irange(4)) {
-          __riscv_vse32_v_f32m1(
-            (float*)&input_tile + row * 4,
-            __riscv_vle32_v_f32m1(&block[row][0], 4),
-            4);
-        }
-
-        TILE;
-
-        float oblock[2][2];
-        for (const auto row : c10::irange(2)) {
-          __riscv_vse32_v_f32m1(
-            &oblock[row][0],
-            __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 2),
-            2);
-        }
-        for (const auto row : c10::irange(2)) {
-          for (const auto col : c10::irange(2)) {
-            if (2 * oth + row < args.out_rows &&
-                2 * otw + col < args.out_cols) {
-              output[(2 * oth + row) * args.out_cols + 2 * otw + col] =
-                  oblock[row][col];
-            }
-          }
-        }
+  if (ocol_start >= ocol_end) {
+    for (const auto orow : c10::irange(args.out_rows)) {
+      float* const out_row = output + orow * args.out_cols;
+      for (const auto ocol : c10::irange(args.out_cols)) {
+        out_row[ocol] = depthwise3x3_pixel_scalar__rvv(
+            args, input, kernel, bias_val, orow, ocol);
       }
+    }
+    return;
+  }
+
+  int64_t orow = 0;
+  while (orow < args.out_rows) {
+    const int64_t ih = orow - args.pad_rows;
+    if (ih >= 0 && ih + 3 < args.in_rows && orow + 1 < args.out_rows) {
+      float* const out_row0 = output + orow * args.out_cols;
+      float* const out_row1 = out_row0 + args.out_cols;
+
+      for (const auto ocol : c10::irange(0, ocol_start)) {
+        out_row0[ocol] = depthwise3x3_pixel_scalar__rvv(
+            args, input, kernel, bias_val, orow, ocol);
+        out_row1[ocol] = depthwise3x3_pixel_scalar__rvv(
+            args, input, kernel, bias_val, orow + 1, ocol);
+      }
+
+      const float* const r0 = input + ih * args.in_cols;
+      const float* const r1 = r0 + args.in_cols;
+      const float* const r2 = r1 + args.in_cols;
+      const float* const r3 = r2 + args.in_cols;
+
+      int64_t ocol = ocol_start;
+      while (ocol < ocol_end) {
+        const size_t vl =
+            __riscv_vsetvl_e32m4(static_cast<size_t>(ocol_end - ocol));
+        const int64_t ic = ocol - args.pad_cols;
+        vfloat32m4_t acc0 = __riscv_vfmv_v_f_f32m4(bias_val, vl);
+        vfloat32m4_t acc1 = __riscv_vfmv_v_f_f32m4(bias_val, vl);
+
+        const float* const p0 = r0 + ic;
+        vfloat32m4_t x0 = __riscv_vle32_v_f32m4(p0, vl);
+        vfloat32m4_t x1 = __riscv_vle32_v_f32m4(p0 + 1, vl);
+        vfloat32m4_t x2 = __riscv_vle32_v_f32m4(p0 + 2, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k00, x0, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k01, x1, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k02, x2, vl);
+
+        const float* const p1 = r1 + ic;
+        x0 = __riscv_vle32_v_f32m4(p1, vl);
+        x1 = __riscv_vle32_v_f32m4(p1 + 1, vl);
+        x2 = __riscv_vle32_v_f32m4(p1 + 2, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k10, x0, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k11, x1, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k12, x2, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k00, x0, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k01, x1, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k02, x2, vl);
+
+        const float* const p2 = r2 + ic;
+        x0 = __riscv_vle32_v_f32m4(p2, vl);
+        x1 = __riscv_vle32_v_f32m4(p2 + 1, vl);
+        x2 = __riscv_vle32_v_f32m4(p2 + 2, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k20, x0, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k21, x1, vl);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, k22, x2, vl);
+        __riscv_vse32_v_f32m4(out_row0 + ocol, acc0, vl);
+
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k10, x0, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k11, x1, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k12, x2, vl);
+
+        const float* const p3 = r3 + ic;
+        x0 = __riscv_vle32_v_f32m4(p3, vl);
+        x1 = __riscv_vle32_v_f32m4(p3 + 1, vl);
+        x2 = __riscv_vle32_v_f32m4(p3 + 2, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k20, x0, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k21, x1, vl);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, k22, x2, vl);
+        __riscv_vse32_v_f32m4(out_row1 + ocol, acc1, vl);
+
+        ocol += static_cast<int64_t>(vl);
+      }
+
+      for (const auto ocol_tail : c10::irange(ocol_end, args.out_cols)) {
+        out_row0[ocol_tail] = depthwise3x3_pixel_scalar__rvv(
+            args, input, kernel, bias_val, orow, ocol_tail);
+        out_row1[ocol_tail] = depthwise3x3_pixel_scalar__rvv(
+            args, input, kernel, bias_val, orow + 1, ocol_tail);
+      }
+      orow += 2;
+    } else {
+      depthwise3x3_single_row__rvv(
+          args,
+          input,
+          kernel,
+          bias_val,
+          output + orow * args.out_cols,
+          orow,
+          ocol_start,
+          ocol_end);
+      ++orow;
     }
   }
 }
