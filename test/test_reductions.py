@@ -4082,6 +4082,86 @@ class TestReductionsCpuOnly(TestCase):
             bins=4)
         self.assertEqual(3.0, actual.sum())
 
+    @dtypes(torch.float32)
+    @parametrize("shape", [(1, 7), (3, 9), (3, 33), (64, 2048), (1, 65536)])
+    @parametrize("layout", ["contiguous", "rowstrided", "innerstrided"])
+    @parametrize("pattern", ["zeros", "random", "dynamicrange", "nan", "inf"])
+    def test_norm_rvv_values(self, device, dtype, shape, layout, pattern):
+        outer, length = shape
+        if layout == "rowstrided":
+            x = torch.empty((outer * 2, length + 1), dtype=dtype, device=device)[
+                ::2, :length
+            ]
+        elif layout == "innerstrided":
+            x = torch.empty((outer, length * 2), dtype=dtype, device=device)[:, ::2]
+        else:
+            x = torch.empty(shape, dtype=dtype, device=device)
+        x.normal_()
+        if pattern == "zeros":
+            x.zero_()
+        elif pattern == "dynamicrange":
+            x *= torch.logspace(-4, 4, length, dtype=dtype, device=device)
+        elif pattern == "nan":
+            x[0, 0] = float("nan")
+        elif pattern == "inf":
+            x[0, 0] = float("inf")
+            x[-1, -1] = -float("inf")
+        expected = torch.linalg.vector_norm(x.double(), 2, dim=-1).to(dtype)
+        actual = torch.linalg.vector_norm(x, 2, dim=-1)
+        self.assertEqual(actual, expected, rtol=1e-4, atol=1e-6)
+        out = torch.empty((outer * 2, 1), dtype=dtype, device=device)[::2]
+        actual = torch.linalg.vector_norm(x, 2, dim=-1, keepdim=True, out=out)
+        self.assertIs(actual, out)
+        self.assertEqual(actual, expected.unsqueeze(-1), rtol=1e-4, atol=1e-6)
+
+    @dtypes(torch.float32)
+    @parametrize("misaligned_input", [False, True])
+    @parametrize("misaligned_output", [False, True])
+    def test_norm_rvv_misaligned(
+        self, device, dtype, misaligned_input, misaligned_output
+    ):
+        if misaligned_input:
+            storage = bytearray(3 * 33 * 4 + 1)
+            x = torch.frombuffer(storage, dtype=dtype, offset=1).reshape(3, 33)
+            x.normal_()
+        else:
+            x = torch.randn((3, 33), dtype=dtype, device=device)
+        if misaligned_output:
+            output_storage = bytearray(3 * 4 + 1)
+            out = torch.frombuffer(output_storage, dtype=dtype, offset=1)
+        else:
+            out = torch.empty(3, dtype=dtype, device=device)
+        expected = torch.linalg.vector_norm(x.double(), 2, dim=-1).to(dtype)
+        actual = torch.linalg.vector_norm(x, 2, dim=-1, out=out)
+        self.assertIs(actual, out)
+        self.assertEqual(actual, expected, rtol=1e-5, atol=1e-6)
+
+    @dtypes(torch.float32)
+    @parametrize("length", [9, 33, 256])
+    @parametrize(
+        "value, expected",
+        [(1e-30, 0.0), (1e19, float("inf")), (1e30, float("inf"))],
+    )
+    def test_norm_rvv_overflow_underflow(
+        self, device, dtype, length, value, expected
+    ):
+        x = torch.full((3, length), value, dtype=dtype, device=device)
+        expected_tensor = torch.full((3,), expected, dtype=dtype, device=device)
+        actual = torch.linalg.vector_norm(x, 2, dim=-1)
+        self.assertEqual(actual, expected_tensor, rtol=0, atol=0)
+
+    @dtypes(torch.float32)
+    def test_norm_rvv_cascade_precision_and_1d_parallel(self, device, dtype):
+        # Issue #65815 pattern: large leading term (2048^2 = 4,194,304) followed
+        # by 1,048,576 unit terms where naive single-accumulator float32 loses
+        # precision across long rows and 1-D parallel reductions.
+        for shape in ((1_048_577,), (4, 262_145)):
+            x = torch.ones(shape, dtype=dtype, device=device)
+            x.reshape(-1)[0] = 2048.0
+            expected = torch.linalg.vector_norm(x.double(), 2, dim=-1).to(dtype)
+            actual = torch.linalg.vector_norm(x, 2, dim=-1)
+            self.assertEqual(actual, expected, rtol=1e-5, atol=1e-5)
+
 class TestReductionsOnCPU(TestCase):
     hw_classification = HardwareClassification.CPU
 
