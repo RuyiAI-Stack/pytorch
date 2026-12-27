@@ -25,6 +25,8 @@ using flip_fn = void(*)(TensorIterator &, const bool);
 using masked_fill_fn = void(*)(TensorIterator &, const Scalar& scalar);
 using masked_select_fn = void(*)(TensorIterator &, int64_t orig_stride);
 using masked_scatter_fn = void(*)(TensorIterator &, const TensorBase &);
+using count_nonzero_lastdim_float_fn =
+    void (*)(int64_t* result, const float* data, int64_t rows, int64_t size);
 
 DECLARE_DISPATCH(index_fn, index_stub)
 DECLARE_DISPATCH(index_fill_fn, index_fill_stub)
@@ -37,5 +39,8 @@ DECLARE_DISPATCH(masked_fill_fn, masked_fill_stub)
 DECLARE_DISPATCH(masked_select_fn, masked_select_serial_stub)
 DECLARE_DISPATCH(masked_select_fn, masked_select_stub)
 DECLARE_DISPATCH(masked_scatter_fn, masked_scatter_stub)
+DECLARE_DISPATCH(
+    count_nonzero_lastdim_float_fn,
+    count_nonzero_lastdim_float_stub)
 
 } // namespace at::native

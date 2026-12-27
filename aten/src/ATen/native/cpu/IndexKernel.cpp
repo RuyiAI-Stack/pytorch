@@ -2,6 +2,7 @@
 #include <ATen/native/IndexKernel.h>
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 
 #include <ATen/Context.h>
@@ -15,6 +16,11 @@
 #include <ATen/cpu/vec/vec.h>
 #include <c10/util/irange.h>
 #include <c10/core/Scalar.h>
+
+#if (defined(CPU_CAPABILITY_RVV) || !defined(HAVE_RVV_CPU_DEFINITION)) && \
+    defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+#include <riscv_vector.h>
+#endif
 
 namespace at::native {
 namespace {
@@ -815,6 +821,64 @@ void flip_kernel(TensorIterator& iter, const bool quantized) {
   }
 }
 
+int64_t count_nonzero_float32_span(const float* ptr, int64_t n) {
+#if (defined(CPU_CAPABILITY_RVV) || !defined(HAVE_RVV_CPU_DEFINITION)) && \
+    defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+  const auto* uptr = reinterpret_cast<const uint32_t*>(ptr);
+  int64_t count = 0;
+  int64_t i = 0;
+  while (i < n) {
+    size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(n - i));
+    vuint32m4_t v = __riscv_vle32_v_u32m4(uptr + i, vl);
+    vuint32m4_t mag = __riscv_vand_vx_u32m4(v, 0x7fffffffU, vl);
+    vbool8_t nz = __riscv_vmsne_vx_u32m4_b8(mag, 0U, vl);
+    count += static_cast<int64_t>(__riscv_vcpop_m_b8(nz, vl));
+    i += static_cast<int64_t>(vl);
+  }
+  return count;
+#else
+  int64_t nonzero[4] = {0};
+  int64_t i = 0;
+  for (; i < n - 3; i += 4) {
+    nonzero[0] += ptr[i] != 0.0f;
+    nonzero[1] += ptr[i + 1] != 0.0f;
+    nonzero[2] += ptr[i + 2] != 0.0f;
+    nonzero[3] += ptr[i + 3] != 0.0f;
+  }
+  for (; i < n; ++i) {
+    nonzero[0] += ptr[i] != 0.0f;
+  }
+  return nonzero[0] + nonzero[1] + nonzero[2] + nonzero[3];
+#endif
+}
+
+void count_nonzero_lastdim_float_kernel(
+    int64_t* result,
+    const float* data,
+    int64_t rows,
+    int64_t size) {
+  if (rows == 1) {
+    result[0] = at::parallel_reduce(
+        0,
+        size,
+        internal::GRAIN_SIZE,
+        int64_t{0},
+        [&](int64_t begin, int64_t end, int64_t ident) {
+          return ident + count_nonzero_float32_span(data + begin, end - begin);
+        },
+        [](int64_t a, int64_t b) { return a + b; });
+  } else {
+    const auto grain = std::max<int64_t>(1, internal::GRAIN_SIZE / size);
+    at::parallel_for(0, rows, grain, [&](int64_t begin, int64_t end) {
+      const float* ptr = data + begin * size;
+      for (int64_t row = begin; row < end; ++row) {
+        result[row] = count_nonzero_float32_span(ptr, size);
+        ptr += size;
+      }
+    });
+  }
+}
+
 } // anonymous namespace
 
 REGISTER_DISPATCH(index_stub, &index_kernel)
@@ -828,5 +892,8 @@ REGISTER_DISPATCH(masked_select_serial_stub, &masked_select_serial_kernel)
 REGISTER_DISPATCH(masked_select_stub, &masked_select_kernel)
 REGISTER_DISPATCH(masked_scatter_stub, &masked_scatter_kernel)
 REGISTER_DISPATCH(flip_stub, &flip_kernel)
+REGISTER_DISPATCH(
+    count_nonzero_lastdim_float_stub,
+    &count_nonzero_lastdim_float_kernel)
 
 } // namespace at::native

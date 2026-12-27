@@ -139,6 +139,7 @@
 #include <c10/util/irange.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -584,6 +585,7 @@ REGISTER_NO_CPU_DISPATCH(index_put_with_sort_quantized_stub)
 DEFINE_DISPATCH(masked_select_serial_stub);
 DEFINE_DISPATCH(masked_select_stub);
 DEFINE_DISPATCH(masked_scatter_stub);
+DEFINE_DISPATCH(count_nonzero_lastdim_float_stub);
 
 DEFINE_DISPATCH(gather_stub);
 DEFINE_DISPATCH(scatter_stub);
@@ -2904,6 +2906,38 @@ Tensor count_nonzero_cuda(const Tensor& self, IntArrayRef dims) {
 }
 
 Tensor count_nonzero_cpu(const Tensor& self, IntArrayRef dims) {
+#if defined(__riscv) && \
+    (defined(HAVE_RVV_CPU_DEFINITION) || \
+     (defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000))
+  if (self.scalar_type() == kFloat && self.layout() == kStrided &&
+      self.dim() > 0 && self.is_contiguous() &&
+      dims.size() == 1 && (dims[0] == -1 || dims[0] == self.dim() - 1) &&
+      reinterpret_cast<uintptr_t>(self.const_data_ptr()) % alignof(float) ==
+          0) {
+#if defined(HAVE_RVV_CPU_DEFINITION)
+    if (get_cpu_capability() == CPUCapability::RVV)
+#endif
+    {
+      auto sizes = self.sizes().vec();
+      sizes.pop_back();
+      auto out = at::empty(sizes, self.options().dtype(kLong));
+      const auto size = self.size(-1);
+      if (size == 0) {
+        return out.zero_();
+      }
+      const auto rows = out.numel();
+      if (rows > 0) {
+        count_nonzero_lastdim_float_stub(
+            kCPU,
+            out.mutable_data_ptr<int64_t>(),
+            self.const_data_ptr<float>(),
+            rows,
+            size);
+      }
+      return out;
+    }
+  }
+#endif
   if (!dims.empty()) {
     auto reduce = self;
     if (reduce.scalar_type() != kBool) {
