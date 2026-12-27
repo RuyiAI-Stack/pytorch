@@ -1,4 +1,5 @@
 import os
+import platform
 import sys
 from collections.abc import Callable
 from typing import Any, cast, Literal, TYPE_CHECKING
@@ -236,10 +237,14 @@ fx_wrapper: bool = os.environ.get("TORCHINDUCTOR_FX_WRAPPER", "0") == "1"
 
 # Controls automatic precompiling of common include files for codecache.CppCodeCache
 # (i.e. for cpp_wrapper mode and for cpp kernels on CPU).  AOTI header precompiling is
-# controlled by a separate flag.
+# controlled by a separate flag.  Disabled by default on RISC-V because GCC's
+# `#pragma riscv intrinsic "vector"` keeps intrinsic tables in non-GTY heap
+# memory and segfaults in riscv_vector::check_builtin_call when instantiating
+# templates from a .gch precompiled header.
 cpp_cache_precompile_headers: bool = (
     os.environ.get(
-        "TORCHINDUCTOR_CPP_CACHE_PRECOMPILE_HEADERS", "0" if is_fbcode() else "1"
+        "TORCHINDUCTOR_CPP_CACHE_PRECOMPILE_HEADERS",
+        "0" if (is_fbcode() or platform.machine().startswith("riscv")) else "1",
     )
     == "1"
 )
@@ -3232,7 +3237,9 @@ class aot_inductor:
     package_constants_on_disk_format: str | None = None
 
     # Experimental.  Controls automatic precompiling of common AOTI include files.
-    precompile_headers: bool = not is_fbcode()
+    precompile_headers: bool = not (
+        is_fbcode() or platform.machine().startswith("riscv")
+    )
 
     # Embed generated kernel binary files into model.so
     embed_kernel_binary: bool | None = None
