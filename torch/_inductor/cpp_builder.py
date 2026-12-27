@@ -1132,6 +1132,195 @@ def _get_linux_aarch64_arch_cflags(cpp_compiler: str) -> list[str]:
     return ["march=native"]
 
 
+def _riscv_isa_has_vector(isa: str) -> bool:
+    tokens = isa.strip().lower().split("_")
+    if not tokens or not tokens[0]:
+        return False
+    profile_match = re.match(r"^rv[ab](\d+)[us]64$", tokens[0])
+    if profile_match and int(profile_match.group(1)) >= 23:
+        return True
+    base_match = re.match(r"^rv(?:64|32)([a-rt-wy0-9]+)(?:[zsx].*)?$", tokens[0])
+    if base_match:
+        for ext_match in re.finditer(
+            r"([a-wy])(?:(\d+)(?:p(\d+))?)?", base_match.group(1)
+        ):
+            if ext_match.group(1) == "v":
+                major = ext_match.group(2)
+                if major is None or int(major) >= 1:
+                    return True
+    for tok in tokens[1:]:
+        tok_match = re.fullmatch(r"v(?:(\d+)(?:p(\d+))?)?", tok)
+        if tok_match:
+            major = tok_match.group(1)
+            if major is None or int(major) >= 1:
+                return True
+    return False
+
+
+def _riscv_isa_max_vlen(isa: str) -> int:
+    if not _riscv_isa_has_vector(isa):
+        return 0
+    vlen = 128
+    for tok in isa.strip().lower().split("_")[1:]:
+        match = re.fullmatch(r"zvl(\d+)b(?:\d+(?:p\d+)?)?", tok)
+        if match:
+            vlen = max(vlen, int(match.group(1)))
+    return vlen
+
+
+@functools.cache
+def _host_supports_riscv_vector(cpuinfo_path: str = "/proc/cpuinfo") -> bool:
+    if platform.machine() != "riscv64" or not sys.platform.startswith("linux"):
+        return False
+    try:
+        capabilities = torch.cpu.get_capabilities()
+    except Exception:
+        capabilities = {}
+    if "rvv" in capabilities:
+        return bool(capabilities["rvv"])
+    try:
+        with open(cpuinfo_path, encoding="utf-8") as cpuinfo:
+            isa_lines = [
+                match.group(1)
+                for line in cpuinfo
+                if (
+                    match := re.match(
+                        r"^(?:hart\s+)?isa\s*:\s*(.*)$", line, re.IGNORECASE
+                    )
+                )
+            ]
+        if isa_lines:
+            return all(_riscv_isa_has_vector(isa) for isa in isa_lines)
+    except OSError:
+        pass
+    return False
+
+
+@functools.cache
+def _get_riscv_vector_max_length(cpuinfo_path: str = "/proc/cpuinfo") -> int:
+    if platform.machine() != "riscv64" or not sys.platform.startswith("linux"):
+        return 0
+    try:
+        capabilities = torch.cpu.get_capabilities()
+    except Exception:
+        capabilities = {}
+    if "rvv" in capabilities and not capabilities["rvv"]:
+        return 0
+    rvv_max_len = int(capabilities.get("rvv_max_length", 0) or 0)
+    if rvv_max_len > 0:
+        return rvv_max_len
+    try:
+        with open(cpuinfo_path, encoding="utf-8") as cpuinfo:
+            vlens = [
+                _riscv_isa_max_vlen(match.group(1))
+                for line in cpuinfo
+                if (
+                    match := re.match(
+                        r"^(?:hart\s+)?isa\s*:\s*(.*)$", line, re.IGNORECASE
+                    )
+                )
+            ]
+        if vlens:
+            return min(vlens)
+    except OSError:
+        pass
+    return 128 if _host_supports_riscv_vector(cpuinfo_path) else 0
+
+
+@functools.cache
+def _compiler_supports_march(cpp_compiler: str, march: str) -> bool:
+    try:
+        subprocess.run(
+            _compiler_command(
+                cpp_compiler,
+                f"-march={march}",
+                "-x",
+                "c++",
+                "-c",
+                "-",
+                "-o",
+                os.devnull,
+            ),
+            input=b"",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+        return True
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return False
+
+
+_RISCV_VECTOR_INTRINSIC_PROBE = (
+    b"#if !defined(__riscv) || !defined(__riscv_v_intrinsic) || "
+    b"__riscv_v_intrinsic < 12000\n#error no rvv\n#endif\n"
+)
+
+
+@functools.cache
+def _compiler_default_has_riscv_vector(cpp_compiler: str) -> bool:
+    try:
+        subprocess.run(
+            _compiler_command(
+                cpp_compiler,
+                "-x",
+                "c++",
+                "-c",
+                "-",
+                "-o",
+                os.devnull,
+            ),
+            input=_RISCV_VECTOR_INTRINSIC_PROBE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+        return True
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return False
+
+
+@functools.cache
+def _compiler_march_has_riscv_vector(cpp_compiler: str, march: str) -> bool:
+    try:
+        subprocess.run(
+            _compiler_command(
+                cpp_compiler,
+                f"-march={march}",
+                "-x",
+                "c++",
+                "-c",
+                "-",
+                "-o",
+                os.devnull,
+            ),
+            input=_RISCV_VECTOR_INTRINSIC_PROBE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+        return True
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return False
+
+
+def _get_riscv64_arch_cflags(cpp_compiler: str) -> list[str]:
+    if (
+        os.getenv("ATEN_CPU_CAPABILITY") != "default"
+        and _host_supports_riscv_vector()
+    ):
+        if _get_riscv_vector_max_length() >= 256 and _compiler_supports_march(
+            cpp_compiler, "rv64gcv_zvl256b"
+        ):
+            return ["march=rv64gcv_zvl256b"]
+        if _compiler_supports_march(cpp_compiler, "rv64gcv"):
+            return ["march=rv64gcv"]
+    return ["march=rv64gc"]
+
+
 def _get_cpu_arch_cflags(cpp_compiler: str) -> list[str]:
     if config.is_fbcode():
         return []
@@ -1150,7 +1339,7 @@ def _get_cpu_arch_cflags(cpp_compiler: str) -> list[str]:
         if machine == "ppc64le":
             return ["mcpu=native"]
         if machine == "riscv64":
-            return ["march=rv64gc"]
+            return _get_riscv64_arch_cflags(cpp_compiler)
         if machine == "riscv32":
             return ["march=rv32gc"]
         if machine in ("aarch64", "arm64"):
@@ -1463,7 +1652,8 @@ def _get_build_args_of_chosen_isa(vec_isa: VecISA) -> tuple[list[str], list[str]
         # Add Windows support later.
         macros.extend(copy.deepcopy(x) for x in vec_isa.build_macro())
 
-        build_flags = [vec_isa.build_arch_flags()]
+        arch_flags = vec_isa.build_arch_flags()
+        build_flags = [arch_flags] if arch_flags else []
 
         if config.is_fbcode():
             cap = str(vec_isa).upper()

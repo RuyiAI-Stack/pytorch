@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable
 from unittest.mock import patch
@@ -8268,6 +8269,223 @@ class CPUReproTests(TestCase):
             for fn in [fn_cmp_slice, fn_cmp_pad, fn_to_bool]:
                 self.common(fn, (a,))
             self.common(fn_bitwise_bool, (a, b))
+
+    def test_riscv64_cpu_arch_cflags(self):
+        from torch._inductor import cpp_builder
+
+        self.assertTrue(
+            cpp_builder._riscv_isa_has_vector("rv64imafdcv_zicbom_zicsr_svpbmt")
+        )
+        self.assertTrue(
+            cpp_builder._riscv_isa_has_vector(
+                "rv64i2p1m2p0a2p1f2p2d2p2c2p0v1p0_zicsr"
+            )
+        )
+        self.assertTrue(cpp_builder._riscv_isa_has_vector("rv64gcv1"))
+        self.assertTrue(cpp_builder._riscv_isa_has_vector("rv64gc_v1"))
+        self.assertTrue(cpp_builder._riscv_isa_has_vector("rv64gc_v_zba_zbb"))
+        self.assertTrue(cpp_builder._riscv_isa_has_vector("rva23u64"))
+        self.assertTrue(cpp_builder._riscv_isa_has_vector("rva23s64_zfh"))
+        self.assertTrue(cpp_builder._riscv_isa_has_vector("rva22u64_v"))
+        self.assertFalse(cpp_builder._riscv_isa_has_vector("rva22u64"))
+        self.assertFalse(cpp_builder._riscv_isa_has_vector("rv64gcv0"))
+        self.assertFalse(cpp_builder._riscv_isa_has_vector("rv64gc_v0"))
+        self.assertFalse(
+            cpp_builder._riscv_isa_has_vector("rv64imafdcv0p7_zicsr")
+        )
+        self.assertFalse(cpp_builder._riscv_isa_has_vector("rv64gc_v0p7"))
+        self.assertFalse(
+            cpp_builder._riscv_isa_has_vector(
+                "rv64imafdc_zicsr_zifencei_svpbmt_svnapot_zve32x"
+            )
+        )
+
+        self.assertEqual(
+            cpp_builder._riscv_isa_max_vlen("rv64imafdcv_zvl256b_zicsr"), 256
+        )
+        self.assertEqual(
+            cpp_builder._riscv_isa_max_vlen("rv64imafdcv_zvl256b1_zicsr"), 256
+        )
+        self.assertEqual(
+            cpp_builder._riscv_isa_max_vlen("rv64imafdcv_zicbom_zicsr"), 128
+        )
+        self.assertEqual(cpp_builder._riscv_isa_max_vlen("rv64imafdc_zicsr"), 0)
+
+        try:
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
+            with (
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="riscv64"),
+                patch(
+                    "torch.cpu.get_capabilities",
+                    return_value={"rvv": True, "rvv_max_length": 128},
+                ),
+                patch.object(
+                    cpp_builder, "_compiler_supports_march", return_value=True
+                ),
+                patch.dict(os.environ, {"ATEN_CPU_CAPABILITY": ""}, clear=False),
+                config.patch({"cpp.march": None}),
+            ):
+                self.assertEqual(
+                    cpp_builder._get_cpu_arch_cflags("g++"), ["march=rv64gcv"]
+                )
+
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
+            with (
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="riscv64"),
+                patch(
+                    "torch.cpu.get_capabilities",
+                    return_value={"rvv": True, "rvv_max_length": 256},
+                ),
+                patch.object(
+                    cpp_builder, "_compiler_supports_march", return_value=True
+                ),
+                patch.dict(os.environ, {"ATEN_CPU_CAPABILITY": ""}, clear=False),
+                config.patch({"cpp.march": None}),
+            ):
+                self.assertEqual(
+                    cpp_builder._get_cpu_arch_cflags("g++"),
+                    ["march=rv64gcv_zvl256b"],
+                )
+
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
+            with (
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="riscv64"),
+                patch(
+                    "torch.cpu.get_capabilities",
+                    return_value={"rvv": True, "rvv_max_length": 256},
+                ),
+                patch.object(
+                    cpp_builder,
+                    "_compiler_supports_march",
+                    side_effect=lambda _cc, m: m == "rv64gcv",
+                ),
+                patch.dict(os.environ, {"ATEN_CPU_CAPABILITY": ""}, clear=False),
+                config.patch({"cpp.march": None}),
+            ):
+                self.assertEqual(
+                    cpp_builder._get_cpu_arch_cflags("g++"), ["march=rv64gcv"]
+                )
+
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
+            with (
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="riscv64"),
+                patch("torch.cpu.get_capabilities", return_value={"rvv": True}),
+                patch.object(
+                    cpp_builder, "_compiler_supports_march", return_value=True
+                ),
+                patch.dict(
+                    os.environ, {"ATEN_CPU_CAPABILITY": "default"}, clear=False
+                ),
+                config.patch({"cpp.march": None}),
+            ):
+                self.assertEqual(
+                    cpp_builder._get_cpu_arch_cflags("g++"), ["march=rv64gc"]
+                )
+
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
+            with (
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="riscv64"),
+                patch("torch.cpu.get_capabilities", return_value={"rvv": False}),
+                patch.object(
+                    cpp_builder, "_compiler_supports_march", return_value=True
+                ),
+                config.patch({"cpp.march": None}),
+            ):
+                self.assertEqual(
+                    cpp_builder._get_cpu_arch_cflags("g++"), ["march=rv64gc"]
+                )
+
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
+            with (
+                patch("sys.platform", "linux"),
+                patch("platform.machine", return_value="riscv64"),
+                patch("torch.cpu.get_capabilities", return_value={"rvv": True}),
+                patch.object(
+                    cpp_builder, "_compiler_supports_march", return_value=False
+                ),
+                config.patch({"cpp.march": None}),
+            ):
+                self.assertEqual(
+                    cpp_builder._get_cpu_arch_cflags("g++"), ["march=rv64gc"]
+                )
+
+            cpp_builder._compiler_default_has_riscv_vector.cache_clear()
+            cpp_builder._compiler_march_has_riscv_vector.cache_clear()
+            try:
+                with patch("subprocess.run") as mock_run:
+                    self.assertTrue(
+                        cpp_builder._compiler_default_has_riscv_vector("mock-g++")
+                    )
+                    self.assertIn(
+                        b"__riscv_v_intrinsic < 12000",
+                        mock_run.call_args.kwargs["input"],
+                    )
+                    self.assertTrue(
+                        cpp_builder._compiler_march_has_riscv_vector(
+                            "mock-g++", "native"
+                        )
+                    )
+                    self.assertIn("-march=native", mock_run.call_args.args[0])
+                    self.assertIn(
+                        b"__riscv_v_intrinsic < 12000",
+                        mock_run.call_args.kwargs["input"],
+                    )
+            finally:
+                cpp_builder._compiler_default_has_riscv_vector.cache_clear()
+                cpp_builder._compiler_march_has_riscv_vector.cache_clear()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                hetero_vlen = os.path.join(tmpdir, "cpuinfo_hetero_vlen")
+                with open(hetero_vlen, "w", encoding="utf-8") as f:
+                    f.write(
+                        "processor\t: 0\n"
+                        "isa\t\t: rv64imafdcv_zvl256b_zicsr\n\n"
+                        "processor\t: 1\n"
+                        "isa\t\t: rv64imafdcv_zicsr\n"
+                    )
+                hetero_nov = os.path.join(tmpdir, "cpuinfo_hetero_nov")
+                with open(hetero_nov, "w", encoding="utf-8") as f:
+                    f.write(
+                        "processor\t: 0\n"
+                        "isa\t\t: rv64imafdcv_zvl256b_zicsr\n\n"
+                        "processor\t: 1\n"
+                        "isa\t\t: rv64imafdc_zicsr\n"
+                    )
+                cpp_builder._host_supports_riscv_vector.cache_clear()
+                cpp_builder._get_riscv_vector_max_length.cache_clear()
+                with (
+                    patch("sys.platform", "linux"),
+                    patch("platform.machine", return_value="riscv64"),
+                    patch("torch.cpu.get_capabilities", return_value={}),
+                ):
+                    self.assertTrue(
+                        cpp_builder._host_supports_riscv_vector(hetero_vlen)
+                    )
+                    self.assertEqual(
+                        cpp_builder._get_riscv_vector_max_length(hetero_vlen),
+                        128,
+                    )
+                    self.assertFalse(
+                        cpp_builder._host_supports_riscv_vector(hetero_nov)
+                    )
+                    self.assertEqual(
+                        cpp_builder._get_riscv_vector_max_length(hetero_nov),
+                        0,
+                    )
+        finally:
+            cpp_builder._host_supports_riscv_vector.cache_clear()
+            cpp_builder._get_riscv_vector_max_length.cache_clear()
 
 
 if __name__ == "__main__":
