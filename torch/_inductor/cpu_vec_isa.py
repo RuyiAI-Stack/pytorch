@@ -35,7 +35,7 @@ def _get_isa_dry_compile_fingerprint(isa_flags: str) -> str:
 
 
 class VecISA:
-    """Describes a CPU SIMD ISA (AVX2, AVX512, NEON, SVE, VSX, ZVECTOR) for
+    """Describes a CPU SIMD ISA (AVX2, AVX512, NEON, SVE, VSX, ZVECTOR, RVV) for
     inductor's CPU vectorization.
 
     Carries the bit width, ``CPU_CAPABILITY_*`` build macros, compiler arch
@@ -68,7 +68,10 @@ class VecISA:
     # In fbcode however, we are using the same compiler for pytorch and for inductor codegen,
     # making the runtime check unnecessary.
     _avx_code = """
-#if defined(CPU_CAPABILITY_AVX512) || defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_ZVECTOR) || defined(CPU_CAPABILITY_NEON) || defined(CPU_CAPABILITY_VSX) || defined(CPU_CAPABILITY_SVE)
+#if defined(CPU_CAPABILITY_AVX512) || defined(CPU_CAPABILITY_AVX2) || \\
+    defined(CPU_CAPABILITY_ZVECTOR) || defined(CPU_CAPABILITY_NEON) || \\
+    defined(CPU_CAPABILITY_VSX) || defined(CPU_CAPABILITY_SVE) || \\
+    defined(CPU_CAPABILITY_RVV)
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
 #endif
@@ -530,6 +533,70 @@ class VecVSX(VecISA):
     __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
 
 
+@dataclasses.dataclass
+class VecRVV(VecISA):
+    _bit_width = 256
+    _macro = [
+        "CPU_CAPABILITY_RVV",
+        "CPU_CAPABILITY=RVV",
+        "HAVE_RVV_CPU_DEFINITION",
+    ]
+    _arch_flags = "-march=rv64gcv"
+    _zvl256b_arch_flags = "-march=rv64gcv_zvl256b"
+    _dtype_nelements = {torch.float: 8, torch.bfloat16: 16, torch.float16: 16}
+
+    def __str__(self) -> str:
+        return "rvv"
+
+    def build_arch_flags(self) -> str:
+        from torch._inductor.cpp_builder import (
+            _compiler_march_has_riscv_vector,
+            _compiler_supports_march,
+            _get_riscv_vector_max_length,
+            _host_supports_riscv_vector,
+            _riscv_isa_has_vector,
+            get_cpp_compiler,
+        )
+
+        march = config.cpp.march
+        if march is not None:
+            if march == "native":
+                if (
+                    _host_supports_riscv_vector()
+                    and _compiler_march_has_riscv_vector(
+                        get_cpp_compiler(), "native"
+                    )
+                ):
+                    return "-march=native"
+                return ""
+            if march and _riscv_isa_has_vector(march):
+                return f"-march={march}"
+            return ""
+
+        if _get_riscv_vector_max_length() >= 256 and _compiler_supports_march(
+            get_cpp_compiler(), "rv64gcv_zvl256b"
+        ):
+            return self._zvl256b_arch_flags
+        return self._arch_flags
+
+    def check_build(self, code: str) -> bool:
+        # Probe host/compiler RVV capability independently of transient
+        # config.cpp.march or ATEN_CPU_CAPABILITY=default overrides so
+        # valid_vec_isa_list()'s process-wide cache is never poisoned or built
+        # with conflicting -march=rv64gc + -march=rv64gcv* flags.
+        saved_cap = os.environ.get("ATEN_CPU_CAPABILITY")
+        try:
+            if saved_cap == "default":
+                os.environ.pop("ATEN_CPU_CAPABILITY", None)
+            with config.patch({"cpp.march": None}):
+                return super().check_build(code)
+        finally:
+            if saved_cap == "default":
+                os.environ["ATEN_CPU_CAPABILITY"] = saved_cap
+
+    __hash__: Callable[[VecISA], Any] = VecISA.__hash__  # type: ignore[assignment]
+
+
 class InvalidVecISA(VecISA):
     _bit_width = 0
     _macro = [""]
@@ -582,6 +649,7 @@ supported_vec_isa_list = [
     VecAVX2(),
     VecNEON(),
     VecSVE(256),
+    VecRVV(),
 ]
 
 
@@ -597,6 +665,7 @@ def get_isa_from_cpu_capability(
         "default": "INVALID_VEC_ISA",
         "zvector": "zvector",
         "vsx": "vsx",
+        "rvv": "rvv",
         "avx2": "avx2",
         "avx512": "avx512",
     }
@@ -643,6 +712,13 @@ def valid_vec_isa_list() -> list[VecISA]:
                             break
     elif arch == "ppc64le":
         isa_list.append(VecVSX())
+    elif arch == "riscv64":
+        from torch._inductor.cpp_builder import _host_supports_riscv_vector
+
+        if _host_supports_riscv_vector():
+            isa = VecRVV()
+            if isa:
+                isa_list.append(isa)
     elif arch == "aarch64":
         caps = torch.cpu.get_capabilities()
         if (caps.get("sve2", False) or caps.get("sve", False)) and caps.get(
@@ -671,6 +747,33 @@ def valid_vec_isa_list() -> list[VecISA]:
 def pick_vec_isa() -> VecISA:
     if config.is_fbcode() and (platform.machine() in ["x86_64", "AMD64"]):
         return VecAVX2()
+
+    if platform.machine() == "riscv64" and config.cpp.march is not None:
+        from torch._inductor.cpp_builder import (
+            _compiler_default_has_riscv_vector,
+            _compiler_march_has_riscv_vector,
+            _compiler_supports_march,
+            _host_supports_riscv_vector,
+            _riscv_isa_has_vector,
+            get_cpp_compiler,
+        )
+
+        march = config.cpp.march
+        if march == "":
+            if not _compiler_default_has_riscv_vector(get_cpp_compiler()):
+                return invalid_vec_isa
+        elif march == "native":
+            if (
+                not _host_supports_riscv_vector()
+                or not _compiler_march_has_riscv_vector(
+                    get_cpp_compiler(), "native"
+                )
+            ):
+                return invalid_vec_isa
+        elif not _riscv_isa_has_vector(march) or not _compiler_supports_march(
+            get_cpp_compiler(), march
+        ):
+            return invalid_vec_isa
 
     _valid_vec_isa_list: list[VecISA] = valid_vec_isa_list()
     if not _valid_vec_isa_list:
