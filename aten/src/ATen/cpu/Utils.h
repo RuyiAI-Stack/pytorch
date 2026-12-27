@@ -17,6 +17,9 @@ TORCH_API std::unordered_map<std::string, c10::IValue> get_cpu_capabilities();
 // Detect if CPU supports AVX512 Vector Neural Network Instructions.
 TORCH_API bool is_avx512_vnni_supported();
 
+// Detect if CPU supports ratified RISC-V Vector (RVV 1.0).
+TORCH_API bool is_rvv_supported();
+
 // Enable the system to use AMX instructions.
 TORCH_API bool init_amx();
 

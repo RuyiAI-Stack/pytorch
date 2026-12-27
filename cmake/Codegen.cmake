@@ -445,6 +445,18 @@ if(INTERN_BUILD_ATEN_OPS)
     list(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG} -march=armv8-a+sve+bf16 -D__ARM_FEATURE_BF16 -msve-vector-bits=128")
   endif()
 
+  if(CXX_RVV_FOUND AND NOT "$ENV{USE_CPU_VECTORIZATION}" STREQUAL "0")
+    # Build .RVV.cpp even when CXX_RVV_FLAGS is empty (user CXXFLAGS already
+    # include -march=rv64gcv*) because -DCPU_CAPABILITY_RVV is required to
+    # select ATen/cpu/vec/rvv/ specializations over CPU_CAPABILITY_DEFAULT.
+    add_compile_definitions("HAVE_RVV_CPU_DEFINITION")
+    if(USE_ROCM)
+      string(APPEND CMAKE_HIP_FLAGS " -DHAVE_RVV_CPU_DEFINITION")
+    endif()
+    list(APPEND CPU_CAPABILITY_NAMES "RVV")
+    list(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG} ${CXX_RVV_FLAGS}")
+  endif()
+
   list(LENGTH CPU_CAPABILITY_NAMES NUM_CPU_CAPABILITY_NAMES)
   math(EXPR NUM_CPU_CAPABILITY_NAMES "${NUM_CPU_CAPABILITY_NAMES}-1")
 

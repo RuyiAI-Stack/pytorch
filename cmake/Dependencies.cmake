@@ -1762,6 +1762,7 @@ add_compile_definitions(USE_EXTERNAL_MZCRC)
 add_compile_definitions(MINIZ_DISABLE_ZIP_READER_CRC32_CHECKS)
 
 find_package(ZVECTOR) # s390x simd support
+find_package(RVV) # riscv vector simd support
 
 #
 # End ATen checks
