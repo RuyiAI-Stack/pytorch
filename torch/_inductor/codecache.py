@@ -121,6 +121,7 @@ from torch._inductor.utils import (
     determine_aoti_mmap_flags,
     fp32_matmul_precision_key,
     get_cpp_wrapper_header_device,
+    get_current_backend,
     is_linux,
     is_windows,
     parallel_num_threads,
@@ -2451,7 +2452,10 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         # Validate extern_libs (e.g. libdevice) match the current env.
         if graph.extern_libs_key is not None:
-            if FxGraphCache._current_extern_libs_key() != graph.extern_libs_key:
+            if (
+                FxGraphCache._current_extern_libs_key(graph.device_types)
+                != graph.extern_libs_key
+            ):
                 cache_info["cache_status_detailed"] = "guard_miss"
                 return None, cache_info
 
@@ -2473,13 +2477,33 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         )
 
     @staticmethod
-    def _current_extern_libs_key() -> str | None:
+    def _current_extern_libs_key(
+        device_types: AbstractSet[str] | None = None,
+    ) -> str | None:
         """
         Fingerprint of the extern libs (e.g. libdevice) the current Triton backend
         links against, or None if it can't be computed (e.g. no Triton backend).
         """
         try:
-            backend = torch.utils._triton.triton_backend()
+            provider: str | None = None
+            if config.triton_provider is not None:
+                if device_types is None:
+                    torch.utils._triton.validate_triton_provider(config.triton_provider)
+                    provider = config.triton_provider
+                else:
+                    for device_type in device_types:
+                        provider = torch.utils._triton.triton_provider_for_device(
+                            config.triton_provider, device_type
+                        )
+                        if provider is not None:
+                            break
+            if (
+                provider is None
+                and device_types == {"cpu"}
+                and get_current_backend("cpu") == "triton"
+            ):
+                provider = torch.utils._triton.get_triton_cpu_backend()
+            backend = torch.utils._triton.triton_backend(provider)
             return torch.utils._triton._extern_libs_key(backend)
         except Exception:
             return None
@@ -2525,7 +2549,11 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         compiled_graph.guards_expr = shape_env.produce_guards_expression(
             placeholders=symints, guards=guards
         )
-        if (extern_libs_key := FxGraphCache._current_extern_libs_key()) is not None:
+        if (
+            extern_libs_key := FxGraphCache._current_extern_libs_key(
+                compiled_graph.device_types
+            )
+        ) is not None:
             compiled_graph.extern_libs_key = extern_libs_key
         disk_compiled_graph = copy(compiled_graph)
         disk_compiled_graph.prepare_for_serialization()

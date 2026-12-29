@@ -3,10 +3,15 @@ import hashlib
 import importlib.util
 import logging
 import os
+import platform
+import threading
+from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
+    from triton.backends.compiler import GPUTarget
+
     import torch
     from torch._dynamo.device_interface import DeviceInterface
 
@@ -106,17 +111,74 @@ def _device_supports_tensor_descriptor() -> bool:
         torch.cuda.is_available()
         and torch.cuda.get_device_capability() >= (9, 0)
         and not torch.version.hip
-    ) or has_triton_cpu_backend()
+    ) or get_triton_cpu_backend() == "cpu"
+
+
+@functools.cache
+def get_triton_cpu_backend(*, require_riscv: bool = False) -> str | None:
+    """Resolve the Triton provider for CPU tensors on this host."""
+    if has_triton_package():
+        from triton.backends import backends
+
+        if not require_riscv and "cpu" in backends:
+            return "cpu"
+        if "riscv" in backends and platform.machine().lower().startswith("riscv"):
+            return "riscv"
+    if require_riscv:
+        raise RuntimeError(
+            "Triton backend 'riscv' requires a RISC-V host and the Triton 'riscv' backend"
+        )
+    return None
+
+
+def validate_triton_provider_name(provider: str | None) -> None:
+    if provider not in (None, "cpu", "riscv", "amd", "nvidia"):
+        raise ValueError(
+            f"Unknown triton_provider={provider!r}. Expected 'amd', 'cpu', 'nvidia' or 'riscv'."
+        )
+
+
+@functools.cache
+def triton_provider_for_device(provider: str, device_type: str) -> str | None:
+    validate_triton_provider_name(provider)
+    if device_type != ("cpu" if provider in ("cpu", "riscv") else "cuda"):
+        return None
+    validate_triton_provider(provider)
+    return provider
+
+
+def validate_triton_provider(provider: str) -> None:
+    """Check an explicit Inductor provider against the installed Triton and hardware."""
+    if provider == "riscv":
+        get_triton_cpu_backend(require_riscv=True)
+        return
+    validate_triton_provider_name(provider)
+    if provider == "cpu":
+        if has_triton_package():
+            from triton.backends import backends
+
+            if "cpu" in backends:
+                return
+        raise RuntimeError("Triton backend 'cpu' requires the Triton 'cpu' backend")
+    if has_triton_package():
+        from triton.backends import backends
+
+        import torch
+
+        if (
+            provider in backends
+            and torch.cuda.is_available()
+            and (torch.version.hip is not None) == (provider == "amd")
+        ):
+            return
+    raise RuntimeError(
+        f"Triton backend {provider!r} requires its registered plugin and a matching GPU"
+    )
 
 
 @functools.cache
 def has_triton_cpu_backend() -> bool:
-    if has_triton_package():
-        import triton
-
-        return "cpu" in triton.backends.backends
-
-    return False
+    return get_triton_cpu_backend() is not None
 
 
 @functools.cache
@@ -449,18 +511,104 @@ def has_triton_for_device(device: "str | torch.device") -> bool:
     return _has_triton_for_interface_on_device(device_interface, device)
 
 
+# Triton's driver selection is process-wide. Serialize Inductor's changes and
+# restore the original selection after a compile-time query for another device.
+_triton_driver_lock = threading.RLock()
+
+
 @functools.cache
-def triton_backend() -> Any:
-    from triton.compiler.compiler import make_backend
+def _provider_driver(driver_factory: Callable[[], Any]) -> Any:
+    return driver_factory()
+
+
+def _installed_driver(driver: Any) -> Any:
+    # Recent Triton resolves its default on first access to .active, which can
+    # fail on a host with no unique default. Preserve the uninitialized state.
+    if hasattr(driver, "_active"):
+        return driver._active
+    return driver.active
+
+
+def _activate_triton_driver(
+    driver: Any, driver_factory: Callable[[], Any], previous: Any
+) -> None:
+    if isinstance(driver_factory, type) and (
+        isinstance(previous, driver_factory)
+        or isinstance(getattr(previous, "_obj", None), driver_factory)
+    ):
+        return
+    # Different factories can return instances of the same class.
+    selected = _provider_driver(driver_factory)
+    if previous is not selected and getattr(previous, "_obj", None) is not selected:
+        driver.set_active(selected)
+
+
+def set_triton_provider_driver(provider: str) -> None:
+    from triton.backends import backends
+    from triton.runtime.driver import driver
+
+    with _triton_driver_lock:
+        _activate_triton_driver(
+            driver, backends[provider].driver, _installed_driver(driver)
+        )
+
+
+def _check_triton_target(target: Any) -> "GPUTarget":
+    """Triton compiles a GPUTarget whose immutable fields form the compiler cache key."""
+    from triton.backends.compiler import GPUTarget
+
+    if not isinstance(target, GPUTarget):
+        raise TypeError(
+            f"Triton compiler target must be a GPUTarget, got {type(target).__qualname__}"
+        )
+    try:
+        hash(target)
+    except TypeError as exc:
+        raise TypeError(
+            f"Triton compiler target {type(target).__qualname__} must be hashable"
+        ) from exc
+    return target
+
+
+def triton_provider_target(provider: str | None = None) -> "GPUTarget":
     from triton.runtime.driver import driver
 
     try:
-        target = driver.active.get_current_target()
+        with _triton_driver_lock:
+            if provider is None:
+                return _check_triton_target(driver.active.get_current_target())
+            from triton.backends import backends
+
+            previous = _installed_driver(driver)
+            backend = backends.get(provider)
+            if backend is None:
+                raise RuntimeError(f"Triton provider {provider!r} is not registered")
+            _activate_triton_driver(driver, backend.driver, previous)
+            try:
+                return _check_triton_target(driver.active.get_current_target())
+            finally:
+                if _installed_driver(driver) is not previous:
+                    driver.set_active(previous)
+    except (ImportError, OSError) as e:
+        if _FAILED_TO_MAP_SEGMENT_FROM_SHARED_OBJECT in str(e):
+            _raise_triton_cache_load_error(e)
+        raise
+
+
+@functools.cache
+def _triton_backend_for_target(target: "GPUTarget") -> Any:
+    from triton.compiler.compiler import make_backend
+
+    try:
         return make_backend(target)
     except (ImportError, OSError) as e:
         if _FAILED_TO_MAP_SEGMENT_FROM_SHARED_OBJECT in str(e):
             _raise_triton_cache_load_error(e)
         raise
+
+
+def triton_backend(provider: str | None = None) -> Any:
+    return _triton_backend_for_target(triton_provider_target(provider))
 
 
 def _extern_libs_key(backend: Any) -> str:
@@ -481,12 +629,22 @@ def _extern_libs_key(backend: Any) -> str:
     return "-".join(parts)
 
 
+def triton_hash_with_backend(
+    provider: str | None = None, *, target: "GPUTarget | None" = None
+) -> str:
+    if target is None:
+        target = triton_provider_target(provider)
+    else:
+        target = _check_triton_target(target)
+    return _triton_hash_for_target(target)
+
+
 @functools.cache
-def triton_hash_with_backend() -> str:
+def _triton_hash_for_target(target: "GPUTarget") -> str:
     from torch._inductor.runtime.triton_compat import triton_key
 
-    backend = triton_backend()
-    key = f"{triton_key()}-{backend.hash()}"
+    backend = _triton_backend_for_target(target)
+    key = f"{triton_key()}-{target.backend}-{target.arch}-{target.warp_size}-{backend.hash()}"
 
     # Hash is upper case so that it can't contain any Python keywords.
     return hashlib.sha256(key.encode("utf-8")).hexdigest().upper()

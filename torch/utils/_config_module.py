@@ -104,6 +104,7 @@ class _Config(Generic[T]):
     value_type: type | None = None
     alias: str | None = None
     implies: dict[Any, dict[str, Any]] | None = None
+    validator: Callable[[Any], None] | None = None
     # Deprecation support
     deprecated: bool = False
     deprecation_message: str | None = None
@@ -117,6 +118,8 @@ class _Config(Generic[T]):
         )
         if self.implies is not None and not isinstance(self.implies, dict):
             raise TypeError("implies must be a dictionary")
+        if self.validator is not None and not callable(self.validator):
+            raise TypeError("validator must be callable")
 
         if self.alias is not None:
             if (
@@ -125,10 +128,11 @@ class _Config(Generic[T]):
                 or self.env_name_default is not None
                 or self.env_name_force is not None
                 or self.implies is not None
+                or self.validator is not None
             ):
                 raise AssertionError(
                     "if alias is set, none of {default, justknob, \
-                        env_name_default, env_name_force and implies} can be set"
+                        env_name_default, env_name_force, implies and validator} can be set"
                 )
 
     @staticmethod
@@ -162,6 +166,7 @@ if TYPE_CHECKING:
         deprecation_message: str | None = None,
         *,
         implies: dict[Any, dict[str, Any]] | None = None,
+        validator: Callable[[Any], None] | None = None,
     ) -> T: ...
 
 else:
@@ -178,6 +183,7 @@ else:
         deprecation_message: str | None = None,
         *,
         implies: dict[Any, dict[str, Any]] | None = None,
+        validator: Callable[[Any], None] | None = None,
     ) -> _Config[T]:
         return _Config(
             default=default,
@@ -190,6 +196,7 @@ else:
             deprecated=deprecated,
             deprecation_message=deprecation_message,
             implies=implies,
+            validator=validator,
         )
 
 
@@ -383,6 +390,7 @@ class _ConfigEntry:
     hide: bool = False
     alias: str | None = None
     implies: dict[Any, dict[str, Any]] | None = None
+    validator: Callable[[Any], None] | None = None
     # Deprecation support
     deprecated: bool = False
     deprecation_message: str | None = None
@@ -396,6 +404,7 @@ class _ConfigEntry:
         self.justknob = config.justknob
         self.alias = config.alias
         self.implies = config.implies
+        self.validator = config.validator
         # Deprecation fields
         self.deprecated = config.deprecated
         self.deprecation_message = config.deprecation_message
@@ -412,6 +421,14 @@ class _ConfigEntry:
                 if (env_value := _read_env_variable(val)) is not None:
                     self.env_value_force = env_value
                     break
+        if self.validator is not None:
+            for initial_val in (
+                self.default,
+                self.env_value_default,
+                self.env_value_force,
+            ):
+                if initial_val is not _UNSET_SENTINEL:
+                    self.validator(initial_val)
 
         # Ensure justknobs and envvars are allowlisted types
         if self.justknob is not None and self.default is not None:
@@ -559,6 +576,8 @@ class ConfigModule(ModuleType):
             if config.alias is not None:
                 self._set_alias_val(config, value)
             else:
+                if value is not _UNSET_SENTINEL and config.validator is not None:
+                    config.validator(value)
                 if name == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(value)
                 config.user_override.set(value)
@@ -734,6 +753,8 @@ class ConfigModule(ModuleType):
                             _validate_implication_source(key, value)
                     if isinstance(module, ConfigModule):
                         entry = module._config[key]
+                        if value is not _UNSET_SENTINEL and entry.validator is not None:
+                            entry.validator(value)
                         # Snapshot before later alias imports can change this value.
                         prior_value = entry.user_override.get()
                         token = entry.user_override.set(prior_value)
@@ -1358,6 +1379,12 @@ class ConfigModule(ModuleType):
 
         """
         config = self._config
+        for k, v in changes.items():
+            if (
+                v is not _UNSET_SENTINEL
+                and (validator := config[k].validator) is not None
+            ):
+                validator(v)
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}

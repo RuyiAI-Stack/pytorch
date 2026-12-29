@@ -5786,7 +5786,7 @@ class SIMDScheduling(BaseScheduling):
             pointwise,
             reduction,
         )
-        from .triton_utils import select_tile_hint
+        from .triton_utils import inductor_meta_for_device, select_tile_hint
 
         kernel_kwargs: dict[str, Any] = dict(
             is_combo_kernel=True,
@@ -5813,7 +5813,9 @@ class SIMDScheduling(BaseScheduling):
         inductor_meta = cast(
             "InductorMeta",
             {
-                **kernel.inductor_meta_common(),
+                **inductor_meta_for_device(
+                    kernel.inductor_meta_common, kernel.triton_meta["device"]
+                ),
                 **kernel.inductor_meta_per_kernel(),
                 "skip_extra_autotune_configs": True,
             },

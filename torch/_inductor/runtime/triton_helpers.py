@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 from .triton_compat import (
     _log2,
     builtins_use_semantic_kwarg,
+    GPUTarget,
     JITFunction,
     libdevice,
     math,
@@ -36,14 +37,17 @@ def skip_gpu_driver_setup():
         _skip_gpu_driver_setup.reset(token)
 
 
-def set_driver_to_cpu():
-    driver = triton.runtime.driver
-    if backend := triton.backends.backends.get("cpu", None):
-        if isinstance(driver.active, backend.driver):
-            # Don't re-initialize backend if it is already active
-            return
-        driver.set_active(backend.driver())
+def set_driver_to_cpu(provider: str | None = None):
+    from torch.utils._triton import set_triton_provider_driver
+
+    selected = "cpu" if provider is None else provider
+    if selected in ("cpu", "riscv") and selected in triton.backends.backends:
+        set_triton_provider_driver(selected)
         return
+    if provider is not None:
+        raise RuntimeError(
+            f"Could not activate requested Triton CPU backend {provider!r}"
+        )
     # This can be a hard error once triton-cpu is merged into fbcode
     warnings.warn(
         "Could not find an active CPU backend. Generated kernels will not be executable!"
@@ -67,25 +71,42 @@ def _is_backend_active(name, backend):
     return False
 
 
-def set_driver_to_gpu():
+def set_driver_to_gpu(provider: str | None = None):
     if _skip_gpu_driver_setup.get():
         return
 
-    driver = triton.runtime.driver
+    if provider is not None:
+        selected = triton.backends.backends.get(provider)
+        if (
+            provider not in ("amd", "nvidia")
+            or selected is None
+            or not _is_backend_active(provider, selected)
+        ):
+            raise RuntimeError(
+                f"Could not activate requested Triton GPU backend {provider!r}"
+            )
+        from torch.utils._triton import set_triton_provider_driver
+
+        set_triton_provider_driver(provider)
+        return
     for name, backend in triton.backends.backends.items():
-        if _is_backend_active(name, backend) and name != "cpu":
-            # After https://github.com/triton-lang/triton/commit/b844d519bc5e86edf00fe6b3c6c2d1badcd509a4,
-            # `driver.active` can be of `LazyProxy` type and the sign of this - `_obj` attribute.
-            if (
-                isinstance(driver.active, backend.driver)
-                or hasattr(driver.active, "_obj")
-                and isinstance(driver.active._obj, backend.driver)
-            ):
-                # Don't re-initialize backend if it is already active
-                return
-            driver.set_active(backend.driver())
+        if name not in ("cpu", "riscv") and _is_backend_active(name, backend):
+            from torch.utils._triton import set_triton_provider_driver
+
+            set_triton_provider_driver(name)
             return
     raise RuntimeError("Could not find an active GPU backend")
+
+
+def get_compiler_target(device_props, arch):
+    if device_props.triton_backend == "riscv":
+        # A CPU scheduling hint such as warp size 32 is not a hardware target.
+        from torch.utils._triton import triton_provider_target
+
+        return triton_provider_target("riscv")
+    if GPUTarget is None:
+        raise AssertionError("expected GPUTarget to be not None")
+    return GPUTarget(device_props.type, arch, device_props.warp_size_or_default)
 
 
 def get_backend_options_for_target(target, options=None):
