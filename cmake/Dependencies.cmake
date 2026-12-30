@@ -342,10 +342,10 @@ if(USE_PYTORCH_QNNPACK OR USE_XNNPACK)
         "Turn this warning off by USE_{Q/X}NNPACK=OFF.")
       set(DISABLE_NNPACK_AND_FAMILY ON)
     endif()
-    if(NOT IOS AND NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "^(i686|AMD64|x86_64|armv[0-9].*|arm64|aarch64)$"))
+    if(NOT IOS AND NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "^(i686|AMD64|x86_64|armv[0-9].*|arm64|aarch64|riscv64)$"))
       message(WARNING
         "Target architecture \"${CMAKE_SYSTEM_PROCESSOR}\" is not supported in {Q/X}NNPACK. "
-        "Supported architectures are x86, x86-64, ARM, and ARM64. "
+        "Supported architectures are x86, x86-64, ARM, ARM64, and RISC-V 64. "
         "Turn this warning off by USE_{Q/X}NNPACK=OFF.")
       set(DISABLE_NNPACK_AND_FAMILY ON)
     endif()
@@ -357,6 +357,12 @@ if(USE_PYTORCH_QNNPACK OR USE_XNNPACK)
   else()
     # Disable unsupported NNPack combinations with MSVC
     if(MSVC)
+      caffe2_update_option(USE_PYTORCH_QNNPACK OFF)
+    endif()
+    # QNNPACK has no RISC-V micro-kernels and aborts the configure step with
+    # "Unrecognized CMAKE_SYSTEM_PROCESSOR = riscv64". Only XNNPACK supports
+    # RISC-V, so drop QNNPACK on that architecture.
+    if(CPU_RISCV)
       caffe2_update_option(USE_PYTORCH_QNNPACK OFF)
     endif()
 
